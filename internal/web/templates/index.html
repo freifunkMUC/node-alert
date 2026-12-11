@@ -1,0 +1,31 @@
+{{define "content"}}<div class="card shadow-sm"><div class="card-body">
+<h1 class="h3">Knoten-Benachrichtigung</h1>
+<p class="text-body-secondary">Du erfährst, wenn dein Knoten offline geht. Suche ihn nach Name, Knoten-ID oder MAC-Adresse.</p>
+<details class="mb-3 small"><summary>Welche Daten werden gespeichert?</summary>
+<p class="mt-2 mb-0 text-body-secondary">Gespeichert werden die Adresse des Kanals (E-Mail, Telegram-Chat, Matrix-ID oder Webhook-URL), die Knoten-IDs und Zeitstempel. Beim Abbestellen wird alles gelöscht. Unbestätigte Anfragen verfallen automatisch.</p></details>
+<form method="get" action="/search" role="search">
+<label class="form-label" for="q">Knotenname, ID oder MAC (mindestens 3 Zeichen)</label>
+<div class="input-group"><input class="form-control" type="search" id="q" name="q" value="{{.D.Query}}" minlength="3" required>
+<button class="btn btn-primary" type="submit">Suchen</button></div></form>
+{{if .D.Error}}<div class="alert alert-danger mt-3 mb-0" role="alert">{{.D.Error}}</div>{{end}}
+</div></div>
+{{if .D.Searched}}{{if .D.Results}}
+<form method="post" action="/subscribe" class="card shadow-sm mt-3"><div class="card-body">
+<h2 class="h5">Treffer</h2>
+{{if .D.Truncated}}<div class="alert alert-info" role="status">Es werden höchstens 50 Treffer angezeigt; bitte Suche eingrenzen.</div>{{end}}
+<fieldset class="mb-4"><legend class="form-label fs-6">Knoten auswählen (höchstens {{.D.MaxNodes}})</legend>
+<div class="table-responsive"><table class="table table-sm align-middle mb-0"><thead><tr><th scope="col">Auswahl</th><th scope="col">Name</th><th scope="col" class="d-none d-sm-table-cell">ID</th><th scope="col">Status</th></tr></thead><tbody>
+{{range .D.Results}}<tr><td><input class="form-check-input" type="checkbox" id="n-{{.ID}}" name="node" value="{{.ID}}" aria-label="{{.Hostname}} auswählen"></td>
+<td>{{.Hostname}}<div class="small d-sm-none"><code>{{.ID}}</code></div></td><td class="d-none d-sm-table-cell"><code>{{.ID}}</code></td>
+<td>{{if .Online}}<span class="badge text-bg-success">online</span>{{else}}<span class="badge text-bg-secondary">offline</span>{{end}}</td></tr>
+{{if .Mesh}}<tr><td></td><td colspan="3" class="small"><div class="text-body-secondary mb-1">Teil eines Meshes mit {{len .Mesh}} weiteren Knoten. Fallen sie aus, kannst du ebenfalls benachrichtigt werden:</div>
+<ul class="list-unstyled mesh-list ps-3 mb-1">{{range .Mesh}}<li class="form-check"><label class="form-check-label"><input class="form-check-input" type="checkbox" name="node" value="{{.ID}}"> {{.Hostname}} <code>{{.ID}}</code> {{if .Online}}<span class="badge text-bg-success">online</span>{{else}}<span class="badge text-bg-secondary">offline</span>{{end}}</label></li>{{end}}</ul></td></tr>{{end}}{{end}}
+</tbody></table></div></fieldset>
+<div class="mb-3"><label class="form-label" for="channel">Kanal</label>
+<select class="form-select" id="channel" name="channel">{{range .D.Channels}}<option value="{{.Key}}">{{.Label}}</option>{{end}}</select></div>
+<div class="mb-4"><label class="form-label" for="address">Adresse</label>
+<input class="form-control" type="text" id="address" name="address" autocomplete="off" aria-describedby="address-help">
+<div id="address-help" class="form-text">E-Mail-Adresse, Matrix-ID oder Webhook-URL, je nach Kanal. Bei Telegram leer lassen.</div></div>
+<button type="submit" class="btn btn-primary">Benachrichtigung anfordern</button>
+</div></form>
+{{else}}<div class="alert alert-info mt-3" role="status">Keine Knoten gefunden.</div>{{end}}{{end}}{{end}}

@@ -1,0 +1,11 @@
+{{define "content"}}<div class="card shadow-sm"><div class="card-body">
+<h1 class="h3">Prometheus-Token</h1>
+<div class="alert alert-warning" role="status">Dieser Token wird nur jetzt angezeigt. Speichere ihn, er lässt sich später nicht mehr abrufen. Ein früherer Token ist ab sofort ungültig.</div>
+<pre><code class="secret">{{.D.ScrapeToken}}</code></pre>
+<p class="small text-body-secondary">Speichere ihn als Datei <code>/etc/prometheus/freifunk-nodes.token</code> (nur für Prometheus lesbar).</p>
+<h2 class="h5 mt-4">scrape_config</h2>
+<pre><code>{{.D.ScrapeConfig}}</code></pre>
+<h2 class="h5">Beispiel-Alarmregel</h2>
+<pre><code>{{.D.AlertRule}}</code></pre>
+<a class="btn btn-outline-secondary" href="/manage/{{.D.Token}}">Zurück zur Verwaltung</a>
+</div></div>{{end}}

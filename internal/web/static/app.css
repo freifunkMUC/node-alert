@@ -1,0 +1,37 @@
+:root {
+  --bs-body-font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --bs-body-color: #2d3436;
+  --bs-body-color-rgb: 45, 52, 54;
+  --bs-border-color: #dfe6e9;
+  --bs-primary: #dc0067;
+  --bs-primary-rgb: 220, 0, 103;
+  --bs-link-color: #dc0067;
+  --bs-link-color-rgb: 220, 0, 103;
+  --bs-link-hover-color: #b00054;
+  --bs-link-hover-color-rgb: 176, 0, 84;
+  --bs-success: #00b894;
+  --bs-success-rgb: 0, 184, 148;
+  --bs-focus-ring-color: rgba(9, 132, 227, .35);
+}
+body { background-color: var(--bs-tertiary-bg); }
+.navbar { border-top: 3px solid #ffb400; }
+.navbar-brand { font-size: 1rem; font-weight: 600; }
+.btn-primary {
+  --bs-btn-bg: #dc0067;
+  --bs-btn-border-color: #dc0067;
+  --bs-btn-hover-bg: #b00054;
+  --bs-btn-hover-border-color: #b00054;
+  --bs-btn-active-bg: #b00054;
+  --bs-btn-active-border-color: #b00054;
+  --bs-btn-disabled-bg: #dc0067;
+  --bs-btn-disabled-border-color: #dc0067;
+  --bs-btn-focus-shadow-rgb: 9, 132, 227;
+}
+.text-bg-success { color: #0f0f10 !important; background-color: #00b894 !important; }
+.form-control:focus, .form-select:focus { border-color: #0984e3; }
+.form-check-input:checked { background-color: #dc0067; border-color: #dc0067; }
+.form-check-input:focus { border-color: #0984e3; }
+details summary { cursor: pointer; }
+.secret { user-select: all; word-break: break-all; }
+code { word-break: break-all; }
+.mesh-list { border-left: 3px solid var(--bs-border-color); }

@@ -1,0 +1,4 @@
+.git
+.github
+*.sqlite3*
+data/

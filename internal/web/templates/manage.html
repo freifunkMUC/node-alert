@@ -1,0 +1,72 @@
+{{define "content"}}<div class="card shadow-sm"><div class="card-body">
+<h1 class="h3">Benachrichtigungen verwalten</h1>
+<p class="text-body-secondary mb-0">Kanal und überwachte Knoten dieser Adresse.</p>
+{{if .D.Notice}}<div class="alert alert-success mt-3 mb-0" role="status">{{.D.Notice}}</div>{{end}}
+</div></div>
+
+<div class="card shadow-sm mt-3"><div class="card-body">
+<h2 class="h5">Kanal und Adresse</h2>
+<dl class="row mb-0"><dt class="col-sm-3">Kanal</dt><dd class="col-sm-9">{{.D.Channel}}</dd>
+<dt class="col-sm-3">Adresse</dt><dd class="col-sm-9 mb-0">{{.D.Address}}</dd></dl>
+{{if .D.Secret}}<hr><h3 class="h6">Webhook-Signatur</h3>
+<p class="small text-body-secondary">Jede Anfrage enthält den Header <code>X-Node-Alert-Signature</code> mit dem Wert <code>sha256=hex(HMAC(secret, timestamp + "." + body))</code>. Geheimnis:</p>
+<pre class="mb-0"><code class="secret">{{.D.Secret}}</code></pre>{{end}}
+</div></div>
+
+<div class="card shadow-sm mt-3"><div class="card-body">
+<h2 class="h5">Knoten <span class="text-body-secondary fw-normal fs-6">{{len .D.Nodes}} von {{.D.MaxNodes}}</span></h2>
+{{if .D.Nodes}}<div class="table-responsive"><table class="table table-sm align-middle mb-0"><thead><tr><th scope="col">Name</th><th scope="col" class="d-none d-sm-table-cell">ID</th><th scope="col">Status</th><th scope="col"><span class="visually-hidden">Aktion</span></th></tr></thead><tbody>
+{{range .D.Nodes}}<tr><td>{{.Hostname}}<div class="small d-sm-none"><code>{{.ID}}</code></div></td><td class="d-none d-sm-table-cell"><code>{{.ID}}</code></td>
+<td>{{if .Known}}{{if .Online}}<span class="badge text-bg-success">online</span>{{else}}<span class="badge text-bg-secondary">offline</span>{{end}}{{else}}<span class="badge text-bg-light border">unbekannt</span>{{end}}</td>
+<td class="text-end"><form method="post" action="/manage/{{$.D.Token}}/remove"><input type="hidden" name="node" value="{{.ID}}"><button type="submit" class="btn btn-sm btn-outline-secondary text-nowrap">Entfernen</button></form></td></tr>{{end}}
+</tbody></table></div>{{else}}<p class="mb-0 text-body-secondary">Keine Knoten.</p>{{end}}
+</div></div>
+
+{{if .D.MeshPartners}}<div class="card shadow-sm mt-3"><div class="card-body">
+<h2 class="h5">Weitere Knoten im Mesh</h2>
+<p class="small text-body-secondary">Diese Knoten hängen im selben Mesh wie deine Knoten.</p>
+<div class="table-responsive"><table class="table table-sm align-middle mb-0"><thead><tr><th scope="col">Name</th><th scope="col" class="d-none d-sm-table-cell">ID</th><th scope="col">Status</th><th scope="col"><span class="visually-hidden">Aktion</span></th></tr></thead><tbody>
+{{range .D.MeshPartners}}<tr><td>{{.Hostname}}<div class="small d-sm-none"><code>{{.ID}}</code></div></td><td class="d-none d-sm-table-cell"><code>{{.ID}}</code></td>
+<td>{{if .Online}}<span class="badge text-bg-success">online</span>{{else}}<span class="badge text-bg-secondary">offline</span>{{end}}</td>
+<td class="text-end"><form method="post" action="/manage/{{$.D.Token}}/add"><input type="hidden" name="node" value="{{.ID}}"><button type="submit" class="btn btn-sm btn-outline-secondary text-nowrap">Mit überwachen</button></form></td></tr>{{end}}
+</tbody></table></div>
+</div></div>{{end}}
+
+<div class="card shadow-sm mt-3"><div class="card-body">
+<h2 class="h5">Knoten hinzufügen</h2>
+<form method="post" action="/manage/{{.D.Token}}/add">
+<label class="form-label" for="node">Knoten-ID oder MAC</label>
+<div class="input-group"><input class="form-control" type="text" id="node" name="node" required>
+<button type="submit" class="btn btn-primary">Hinzufügen</button></div></form>
+</div></div>
+
+<div class="card shadow-sm mt-3"><div class="card-body">
+<h2 class="h5">Prometheus</h2>
+<p class="small text-body-secondary">Metriken deiner Knoten (Status, Clients, Last, Links) für dein eigenes Prometheus, abrufbar mit einem persönlichen Token.</p>
+{{if .D.ScrapeCreated}}<p>Token erzeugt am {{.D.ScrapeCreated}}. Aus Sicherheitsgründen wird er nicht mehr angezeigt.</p>
+<div class="d-flex flex-wrap gap-2 mb-3">
+<form method="post" action="/manage/{{.D.Token}}/scrape"><button type="submit" class="btn btn-outline-secondary">Neu erzeugen</button></form>
+<form method="post" action="/manage/{{.D.Token}}/scrape/delete"><button type="submit" class="btn btn-outline-danger">Widerrufen</button></form></div>
+<p class="small text-body-secondary mb-1">Neu erzeugen ersetzt den alten Token sofort.</p>
+<h3 class="h6 mt-3">scrape_config</h3><pre><code>{{.D.ScrapeConfig}}</code></pre>
+<h3 class="h6">Beispiel-Alarmregel</h3><pre class="mb-0"><code>{{.D.AlertRule}}</code></pre>
+{{else}}<form method="post" action="/manage/{{.D.Token}}/scrape"><button type="submit" class="btn btn-outline-secondary">Token erzeugen</button></form>{{end}}
+</div></div>
+
+<div class="card shadow-sm mt-3"><div class="card-body">
+<h2 class="h5">Testnachricht</h2>
+<p class="small text-body-secondary">Sendet eine Nachricht an den eingerichteten Kanal.</p>
+<form method="post" action="/manage/{{.D.Token}}/test"><button type="submit" class="btn btn-outline-secondary">Testnachricht senden</button></form>
+</div></div>
+
+<div class="card shadow-sm mt-3"><div class="card-body">
+<h2 class="h5">Verwalten-Link</h2>
+<p class="small text-body-secondary">Erzeugt einen neuen Link und sendet ihn an den eingerichteten Kanal. Der bisherige Link und alle älteren Nachrichten mit Link werden ungültig.</p>
+<form method="post" action="/manage/{{.D.Token}}/rotate"><button type="submit" class="btn btn-outline-secondary">Neuen Verwalten-Link erzeugen (alte Links werden ungültig)</button></form>
+</div></div>
+
+<div class="card border-danger shadow-sm mt-3"><div class="card-body">
+<h2 class="h5 text-danger">Abbestellen</h2>
+<p class="small text-body-secondary">Beendet alle Benachrichtigungen und löscht die gespeicherten Daten.</p>
+<form method="post" action="/manage/{{.D.Token}}/delete"><button type="submit" class="btn btn-outline-danger">Alles löschen und abbestellen</button></form>
+</div></div>{{end}}

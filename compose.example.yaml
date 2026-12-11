@@ -1,0 +1,41 @@
+services:
+  node-alert:
+    image: ghcr.io/freifunkmuc/node-alert:main # pin a version tag or digest in production
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 256m
+    pids_limit: 128
+    ports:
+      - 127.0.0.1:8080:8080 # behind a TLS reverse proxy
+    environment:
+      BASE_URL: https://alert.example.org
+      DATA_URL: https://map.example.org/data/meshviewer.json
+      SITE_NAME: Freifunk Example
+      NODE_URL: https://map.example.org/#!/en/map/{id}
+      DATA_KEY_FILE: /run/secrets/data_key
+      # METRICS_LISTEN: ":9090"  # internal network only, never publish; scrape /metrics
+      PRIVACY_URL: https://example.org/privacy
+      IMPRINT_URL: https://example.org/imprint
+      # LOGO_FILE: /logo.svg  # mount the file read-only
+      TRUST_PROXY: "true"
+      SMTP_HOST: mail.example.org
+      SMTP_USER: alert@example.org
+      SMTP_PASSWORD_FILE: /run/secrets/smtp_password
+      SMTP_FROM: Freifunk Example <alert@example.org>
+      TELEGRAM_TOKEN_FILE: /run/secrets/telegram_token
+      MATRIX_HOMESERVER: https://matrix.example.org
+      MATRIX_TOKEN_FILE: /run/secrets/matrix_token
+    secrets: [data_key, smtp_password, telegram_token, matrix_token]
+    volumes:
+      - data:/data
+
+secrets:
+  data_key: { file: ./secrets/data_key }
+  smtp_password: { file: ./secrets/smtp_password }
+  telegram_token: { file: ./secrets/telegram_token }
+  matrix_token: { file: ./secrets/matrix_token }
+
+volumes:
+  data: {}

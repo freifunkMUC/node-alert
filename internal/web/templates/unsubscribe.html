@@ -1,0 +1,5 @@
+{{define "content"}}<div class="card shadow-sm"><div class="card-body">
+<h1 class="h3">Abbestellen</h1>
+<p class="text-body-secondary">Alle Benachrichtigungen für diese Adresse beenden und die gespeicherten Daten löschen?</p>
+<form method="post" action="/unsubscribe/{{.D.Token}}"><input type="hidden" name="List-Unsubscribe" value="One-Click"><button type="submit" class="btn btn-outline-danger">Abbestellen</button></form>
+</div></div>{{end}}

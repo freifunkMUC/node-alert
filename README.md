@@ -1,0 +1,94 @@
+# node-alert
+
+Opt-in offline notifications for Freifunk node operators. Operators pick their nodes on a small web page and choose a channel: email, Telegram, Matrix or a webhook. The channel is verified before anything is sent. node-alert reads the `meshviewer.json` that [yanic](https://github.com/FreifunkBremen/yanic) writes and never contacts the nodes themselves.
+
+## How it works
+
+- **Subscribe:** search a node by name, node ID or MAC, then pick a channel. If the node is part of a mesh (WiFi or cable links to other nodes), its mesh partners are offered as well; the manage page lists partners that are not monitored yet. The confirmation goes out over that channel: a link by email, Matrix or webhook, or a deep link that starts the Telegram bot.
+- **Confirm:** the confirm page needs a button press, so mail scanners that prefetch links cannot confirm by accident. Unconfirmed requests expire after 24 hours.
+- **Alerts:** a node counts as offline once it has not been seen for `OFFLINE_AFTER`. Each node triggers one alert per outage and one message when it comes back.
+- **Mass outages:** when many nodes of a domain go offline at the same time (gateway down, maintenance), alerts are suppressed. Data older than `STALE_AFTER` is ignored, so a dead collector does not mark every node as offline.
+- **Manage and unsubscribe:** every message links to a manage page (add or remove nodes, send a test message, delete everything) and to an unsubscribe page. Emails also carry RFC 8058 one-click `List-Unsubscribe`. In Telegram, `/stop` and `/list` work as well.
+
+## Configuration
+
+Everything is read from environment variables. `<NAME>_FILE` reads the value from a file instead.
+
+| Variable | Default | |
+|---|---|---|
+| `BASE_URL` | – | public URL, required |
+| `DATA_URL` | – | `meshviewer.json` URL, required |
+| `DATA_KEY` | – | base64 key (≥32 bytes, `openssl rand -base64 32`) for encryption at rest, required; keep a copy in your password manager, without it the data is lost |
+| `DB_PATH` | `/data/node-alert.sqlite3` | SQLite database |
+| `SITE_NAME` | `Freifunk` | used in messages and pages |
+| `NODE_URL` | – | map link, `{id}` is replaced by the node ID |
+| `PRIVACY_URL`, `IMPRINT_URL` | – | footer links |
+| `LOGO_FILE` | – | path to an SVG, PNG or WebP logo (≤512 KiB) shown in the page header |
+| `TZ_NAME` | `Europe/Berlin` | time zone in messages |
+| `POLL_INTERVAL` | `1m` | |
+| `OFFLINE_AFTER` | `15m` | |
+| `STALE_AFTER` | `10m` | |
+| `MASS_OUTAGE_MIN`, `MASS_OUTAGE_RATIO`, `MASS_OUTAGE_WINDOW` | `10`, `0.2`, `10m` | suppress alerts when ≥ min and ≥ ratio of a domain's nodes went offline within the window |
+| `MAX_NODES_PER_SUBSCRIBER` | `20` | |
+| `METRICS_LISTEN` | – | address of the internal metrics listener, e.g. `127.0.0.1:9090`; disabled when empty, see [Operational metrics](#operational-metrics) |
+| `TRUST_PROXY` | `false` | take the client IP (for rate limits) from `X-Forwarded-For` |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM`, `SMTP_TLS` | port `587`, `starttls` | email channel, enabled when `SMTP_HOST` is set; `SMTP_TLS` is `starttls`, `tls` or `none` |
+| `TELEGRAM_TOKEN` | – | Telegram channel (bot token from @BotFather) |
+| `MATRIX_HOMESERVER`, `MATRIX_TOKEN` | – | Matrix channel (access token of a bot account) |
+| `WEBHOOKS`, `WEBHOOK_ALLOW_HTTP` | `true`, `false` | webhook channel; HTTPS only by default |
+
+Run a single instance; the state lives in one SQLite file. See [`compose.example.yaml`](compose.example.yaml) for a deployment behind a TLS reverse proxy.
+
+## Webhooks
+
+node-alert sends a `POST` with a JSON body:
+
+```json
+{"event": "offline", "subject": "…", "text": "…",
+ "node": {"id": "…", "hostname": "…", "domain": "…", "last_seen": "…"},
+ "since": "…", "action_url": "…", "timestamp": "…"}
+```
+
+`event` is `verify`, `offline`, `online` or `test`. Each request carries `X-Node-Alert-Timestamp` (unix seconds) and `X-Node-Alert-Signature: sha256=<hex>`, an HMAC-SHA256 over `timestamp + "." + body` with the secret shown on the manage page. Only publicly routable addresses are allowed: private, loopback and similar ranges are blocked at connect time, and redirects are not followed.
+
+## Prometheus
+
+Subscribers can scrape the metrics of their own nodes into their Prometheus. Create a token on the manage page (shown once, a new one replaces the old one, revocable); only a hash is stored.
+
+`GET /metrics` with `Authorization: Bearer <token>` (no query parameter). Failures return `401` with `WWW-Authenticate: Bearer`; 10 failed attempts per client in 10 minutes, or more than 30 scrapes per minute per subscriber, return `429`. `503` before the first data fetch.
+
+Metrics, all labelled `node_id`, `hostname`, `domain`: `freifunk_node_up`, `freifunk_node_last_seen_timestamp_seconds`, and for nodes with statistics `freifunk_node_uptime_seconds`, `freifunk_node_clients{band}`, `freifunk_node_clients_total`, `freifunk_node_load1`, `freifunk_node_memory_usage_ratio`, `freifunk_node_rootfs_usage_ratio`, `freifunk_node_info`, plus `freifunk_node_link_throughput{peer_id,peer_hostname,type}` per link. `freifunk_node_data_timestamp_seconds` is the generation time of the map data. A subscribed node missing from the data reports `up 0`.
+
+```yaml
+scrape_configs:
+  - job_name: freifunk-nodes
+    scheme: https
+    metrics_path: /metrics
+    scrape_interval: 60s
+    authorization:
+      credentials_file: /etc/prometheus/freifunk-nodes.token
+    static_configs:
+      - targets: ["alert.example.org"]
+```
+
+## Operational metrics
+
+With `METRICS_LISTEN` set, a second listener serves Prometheus metrics (`node_alert_*`) at `GET /metrics`: deliveries by channel, event kind and result, cycle results and timestamps, node state counts, mass-outage and warm-up flags, store counts and process basics. Labels never contain addresses, tokens or node names. Do not expose this listener publicly; bind it to localhost or an internal network only.
+
+## Privacy and security
+
+Stored data: the channel address (email address, Telegram chat ID, Matrix ID or webhook URL), the chosen node IDs, and timestamps. Unsubscribing deletes all of it (SQLite `secure_delete`). Logs contain no addresses or tokens.
+
+- Addresses, Matrix rooms, webhook secrets and manage tokens are encrypted with AES-256-GCM using a key derived from `DATA_KEY`. Lookups use HMAC-SHA256 blind indexes, and confirmation tokens are stored only as HMACs. A copied database file alone reveals neither addresses nor working links.
+- Files are created with mode 0600. The container runs as non-root on a read-only root filesystem.
+- Tokens appear in URLs, so pages set `Referrer-Policy: no-referrer`, `Cache-Control: no-store` and `noindex`. Confirming and unsubscribing require a POST, so link scanners cannot trigger them.
+- Reverse-proxy access logs contain the token URLs (`/manage/…`, `/confirm/…`, `/unsubscribe/…`); do not log request paths (or strip them). A manage link can be replaced on the manage page, which invalidates all older links.
+- A subscriber's node IDs are stored in plaintext. They are public data, but in a stolen database copy they can be linked to a pseudonymous subscriber.
+- Webhook targets are restricted to public addresses (checked at connect time), and there are per-IP and per-address rate limits.
+
+## Development
+
+```sh
+go test -race ./...
+golangci-lint run
+```

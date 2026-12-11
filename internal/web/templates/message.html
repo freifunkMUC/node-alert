@@ -1,0 +1,5 @@
+{{define "content"}}<div class="card shadow-sm"><div class="card-body">
+<h1 class="h3">{{.Title}}</h1>
+{{range .D.Lines}}<div class="alert {{if $.D.Error}}alert-danger{{else}}alert-success{{end}}" role="{{if $.D.Error}}alert{{else}}status{{end}}">{{.}}</div>{{end}}
+{{if .D.BackURL}}<a class="btn btn-outline-secondary" href="{{.D.BackURL}}">{{.D.BackText}}</a>{{end}}
+</div></div>{{end}}

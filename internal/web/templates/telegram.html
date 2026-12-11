@@ -1,0 +1,8 @@
+{{define "content"}}<div class="card shadow-sm"><div class="card-body">
+<h1 class="h3">Bestätigung in Telegram</h1>
+<p class="text-body-secondary">Öffne den Link in Telegram und starte den Bot, um die Benachrichtigung zu bestätigen. Der Link ist 24 Stunden gültig.</p>
+<p><a class="btn btn-primary btn-lg" href="{{.D.Link}}">In Telegram öffnen</a></p>
+<p class="form-text">Falls der Button nicht funktioniert: <code>{{.D.Link}}</code></p>
+<h2 class="h6">Knoten</h2>
+<ul class="list-group">{{range .D.Nodes}}<li class="list-group-item d-flex justify-content-between align-items-center gap-2">{{.Hostname}} <code>{{.ID}}</code></li>{{end}}</ul>
+</div></div>{{end}}

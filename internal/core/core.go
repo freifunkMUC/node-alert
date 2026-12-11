@@ -1,0 +1,270 @@
+// Package core holds the domain types and the interfaces shared by all packages.
+package core
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"sort"
+	"time"
+)
+
+// Channel names a notification channel.
+type Channel string
+
+const (
+	ChannelEmail    Channel = "email"
+	ChannelTelegram Channel = "telegram"
+	ChannelMatrix   Channel = "matrix"
+	ChannelWebhook  Channel = "webhook"
+)
+
+// ErrNotFound is returned by Store lookups that find nothing (or only expired rows).
+var ErrNotFound = errors.New("not found")
+
+// ErrLimit is returned when a subscriber would exceed the node limit.
+var ErrLimit = errors.New("node limit exceeded")
+
+// ErrInvalidAddress wraps address validation failures; the message is shown to the user.
+var ErrInvalidAddress = errors.New("invalid address")
+
+// Recipient is where a channel delivers messages.
+type Recipient struct {
+	Channel Channel
+	Address string // email address, Telegram chat id, Matrix user id, webhook URL
+	RoomID  string // Matrix: direct-message room with the user
+	Secret  string // webhook: HMAC-SHA256 key for the signature header
+}
+
+// Subscriber is a verified recipient.
+type Subscriber struct {
+	ID int64
+	Recipient
+	ManageToken string // secret for the manage page and one-click unsubscribe
+	CreatedAt   time.Time
+	VerifiedAt  time.Time
+}
+
+// Pending is an unconfirmed subscription request.
+type Pending struct {
+	Token string
+	Recipient
+	NodeIDs   []string
+	CreatedAt time.Time
+	ExpiresAt time.Time
+}
+
+// Node is one node as seen in the map data.
+type Node struct {
+	ID       string // e.g. "aa0000000001"
+	Hostname string
+	Domain   string // mesh domain/segment, may be empty
+	MAC      string // e.g. "aa:00:00:00:00:01", may be empty
+	LastSeen time.Time
+	Stats    *NodeStats // nil when the data has no statistics for the node
+}
+
+// NodeStats are the statistics a node reports (public map data).
+type NodeStats struct {
+	BootTime           time.Time // zero if unknown
+	Load1              float64
+	MemoryUsage        float64 // ratio 0..1
+	RootfsUsage        float64 // ratio 0..1
+	Clients            int
+	ClientsWifi24      int
+	ClientsWifi5       int
+	ClientsOther       int
+	Model              string
+	FirmwareBase       string
+	FirmwareRelease    string
+	AutoupdaterEnabled bool
+	AutoupdaterBranch  string
+}
+
+// Link is a mesh or VPN link between two nodes.
+type Link struct {
+	Source, Target string
+	Type           string // "wifi", "other" (cable), "vpn", ...
+	SourceTP       int    // throughput reported by the source, 0 if unknown
+	TargetTP       int
+}
+
+// StoreStats are counts for operational metrics.
+type StoreStats struct {
+	Subscribers   map[Channel]int
+	Subscriptions int
+	Pending       int
+	ScrapeTokens  int
+}
+
+// Snapshot is one parsed fetch of the map data.
+type Snapshot struct {
+	Timestamp time.Time       // generation time from the data, not fetch time
+	Nodes     map[string]Node // keyed by Node.ID
+	// Mesh holds direct mesh neighbours (WiFi/cable links between non-gateway
+	// nodes, VPN uplinks excluded), keyed by node id.
+	Mesh  map[string][]string
+	Links []Link // all links between known nodes
+}
+
+// MeshPartners returns the other nodes of id's mesh cloud, sorted by id;
+// at most limit entries when limit > 0.
+func (s *Snapshot) MeshPartners(id string, limit int) []string {
+	if s == nil || len(s.Mesh[id]) == 0 {
+		return nil
+	}
+	seen := map[string]bool{id: true}
+	queue := []string{id}
+	var out []string
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, nb := range s.Mesh[cur] {
+			if !seen[nb] {
+				seen[nb] = true
+				out = append(out, nb)
+				queue = append(queue, nb)
+			}
+		}
+	}
+	sort.Strings(out)
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+// AlertState records what was sent for the current offline period of a node.
+type AlertState int
+
+const (
+	AlertNone       AlertState = 0 // node online, or offline without notification yet
+	AlertSent       AlertState = 1 // offline notification sent; send recovery when back
+	AlertSuppressed AlertState = 2 // offline during a mass outage; alerted later if still offline after it
+	AlertPending    AlertState = 3 // offline, but no delivery succeeded yet; retried next cycle
+)
+
+// NodeState is the persisted state of a subscribed node.
+type NodeState struct {
+	NodeID    string
+	Hostname  string
+	Domain    string // last known domain, for nodes missing from the data
+	Online    bool
+	Alert     AlertState
+	ChangedAt time.Time // time of the last online/offline transition
+	Attempts  int       // failed delivery cycles while AlertPending or retrying
+	// Retry lists subscribers whose last RetryKind message (offline/online)
+	// failed while others succeeded; resent each cycle until delivered.
+	Retry     []int64
+	RetryKind EventKind
+}
+
+// EventKind is the type of a message.
+type EventKind string
+
+const (
+	EventVerify  EventKind = "verify"
+	EventOffline EventKind = "offline"
+	EventOnline  EventKind = "online"
+	EventTest    EventKind = "test"
+)
+
+// Message is a rendered notification; every channel can deliver it as is.
+type Message struct {
+	Kind           EventKind
+	Subject        string    // short, used as email subject
+	Text           string    // plain text, complete with links
+	Node           *Node     // set for offline/online
+	Since          time.Time // offline/online: start of the offline period
+	ActionURL      string    // verify: confirm page; otherwise manage page
+	UnsubscribeURL string    // one-click unsubscribe (RFC 8058, POST); empty for verify
+}
+
+// Sender delivers messages over one channel.
+type Sender interface {
+	Channel() Channel
+	// ValidateAddress checks user input and returns the normalised address.
+	// Errors wrap ErrInvalidAddress and carry a message fit for the user.
+	ValidateAddress(ctx context.Context, address string) (string, error)
+	// Prepare runs once before the verify message, e.g. Matrix opens a DM room
+	// and sets r.RoomID. A no-op for most channels.
+	Prepare(ctx context.Context, r *Recipient) error
+	Send(ctx context.Context, r Recipient, m Message) error
+	// Forget runs after a subscriber is deleted, e.g. Matrix leaves the room.
+	Forget(ctx context.Context, r Recipient) error
+}
+
+// DeepLinker is implemented by channels that verify via a link the user opens
+// in the messenger (Telegram) instead of a message sent to an address.
+type DeepLinker interface {
+	DeepLink(token string) string
+}
+
+// SnapshotProvider gives the latest map data (nil before the first fetch).
+type SnapshotProvider interface {
+	Latest() *Snapshot
+}
+
+// Store persists subscribers, pending requests and node state.
+// All methods are safe for concurrent use.
+type Store interface {
+	CreatePending(ctx context.Context, p Pending) error
+	// GetPending returns ErrNotFound for unknown or expired tokens.
+	GetPending(ctx context.Context, token string) (Pending, error)
+	// CountPendingForAddress counts requests for that address created at or after since.
+	CountPendingForAddress(ctx context.Context, ch Channel, address string, since time.Time) (int, error)
+	// ConfirmPending atomically turns a pending request into a verified subscriber:
+	// address overrides the pending address if non-empty (Telegram chat id);
+	// an existing subscriber with the same channel+address is reused (it keeps its
+	// ManageToken; RoomID/Secret are only filled where empty), otherwise a new one
+	// gets manageToken. All NodeIDs are added (duplicates ignored); the pending row
+	// is deleted. Returns ErrNotFound for unknown or expired tokens, and ErrLimit
+	// (changing nothing) if the subscriber would end up with more than maxNodes nodes.
+	ConfirmPending(ctx context.Context, token, address, manageToken string, now time.Time, maxNodes int) (Subscriber, error)
+	// DeleteExpiredPending deletes expired requests and returns them (Token empty),
+	// so channels can clean up, e.g. Matrix rooms no subscriber uses.
+	DeleteExpiredPending(ctx context.Context, now time.Time) ([]Pending, error)
+
+	SubscriberByManageToken(ctx context.Context, token string) (Subscriber, error)
+	// RotateManageToken replaces the subscriber's manage token; old links stop working.
+	RotateManageToken(ctx context.Context, subscriberID int64, newToken string) (Subscriber, error)
+	SubscriberByAddress(ctx context.Context, ch Channel, address string) (Subscriber, error)
+	// DeleteSubscriber removes the subscriber, its subscriptions and all pending
+	// requests for the same channel and address (old confirm links stop working).
+	DeleteSubscriber(ctx context.Context, id int64) error
+	// NodeIDs lists a subscriber's nodes, sorted.
+	NodeIDs(ctx context.Context, subscriberID int64) ([]string, error)
+	// AddSubscription returns ErrLimit if the subscriber already has maxNodes nodes.
+	AddSubscription(ctx context.Context, subscriberID int64, nodeID string, now time.Time, maxNodes int) error
+	RemoveSubscription(ctx context.Context, subscriberID int64, nodeID string) error
+	SubscribersForNode(ctx context.Context, nodeID string) ([]Subscriber, error)
+	// SubscribedNodeIDs lists every node with at least one subscriber, sorted.
+	SubscribedNodeIDs(ctx context.Context) ([]string, error)
+
+	// SetScrapeToken stores only an HMAC of token as the subscriber's single
+	// Prometheus scrape token, replacing an older one.
+	SetScrapeToken(ctx context.Context, subscriberID int64, token string, now time.Time) error
+	DeleteScrapeToken(ctx context.Context, subscriberID int64) error
+	// ScrapeTokenCreated returns when the token was set, zero time if none.
+	ScrapeTokenCreated(ctx context.Context, subscriberID int64) (time.Time, error)
+	SubscriberByScrapeToken(ctx context.Context, token string) (Subscriber, error)
+	Stats(ctx context.Context) (StoreStats, error)
+
+	NodeStates(ctx context.Context) (map[string]NodeState, error)
+	PutNodeState(ctx context.Context, s NodeState) error
+	// PruneNodeStates deletes state rows of nodes nobody subscribes to.
+	PruneNodeStates(ctx context.Context) (int, error)
+
+	Close() error
+}
+
+// NewToken returns 32 random bytes as unpadded base64url (43 characters,
+// valid as a Telegram deep-link payload).
+func NewToken() string {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return base64.RawURLEncoding.EncodeToString(b)
+}

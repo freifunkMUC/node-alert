@@ -1,0 +1,3 @@
+/node-alert
+*.sqlite3*
+/data/

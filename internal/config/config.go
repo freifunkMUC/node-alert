@@ -1,0 +1,224 @@
+// Package config reads the configuration from environment variables.
+// Every variable can also be read from a file named by <NAME>_FILE.
+package config
+
+import (
+	"bytes"
+	"encoding/base64"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type Config struct {
+	Listen        string        // LISTEN, default ":8080"
+	MetricsListen string        // METRICS_LISTEN, default empty (disabled): internal address for /metrics
+	BaseURL       string        // BASE_URL, public URL, required
+	DataURL       string        // DATA_URL, meshviewer.json, required
+	DBPath        string        // DB_PATH, default "/data/node-alert.sqlite3"
+	SiteName      string        // SITE_NAME, default "Freifunk"
+	TimeZone      string        // TZ_NAME, default "Europe/Berlin"
+	NodeURL       string        // NODE_URL, map link template with {id}
+	PrivacyURL    string        // PRIVACY_URL
+	ImprintURL    string        // IMPRINT_URL
+	Logo          []byte        // LOGO_FILE: path to an SVG, PNG or WebP (at most 512 KiB), read at startup
+	LogoType      string        // MIME type of Logo
+	PollInterval  time.Duration // POLL_INTERVAL, default 1m
+	OfflineAfter  time.Duration // OFFLINE_AFTER, default 15m
+	StaleAfter    time.Duration // STALE_AFTER, default 10m: skip cycles on older data
+	// A domain counts as mass outage when at least MassOutageMin nodes and
+	// MassOutageRatio of its nodes went offline within MassOutageWindow.
+	MassOutageMin    int           // MASS_OUTAGE_MIN, default 10
+	MassOutageRatio  float64       // MASS_OUTAGE_RATIO, default 0.2
+	MassOutageWindow time.Duration // MASS_OUTAGE_WINDOW, default 10m
+	MaxNodes         int           // MAX_NODES_PER_SUBSCRIBER, default 20
+	VerifyTTL        time.Duration // VERIFY_TTL, default 24h
+	TrustProxy       bool          // TRUST_PROXY: client IP from X-Forwarded-For (last hop)
+	// DataKey encrypts personal data at rest: DATA_KEY, base64 of at least 32
+	// random bytes (openssl rand -base64 32), required.
+	DataKey []byte
+
+	SMTPHost     string // SMTP_HOST; email channel enabled when set
+	SMTPPort     int    // SMTP_PORT, default 587
+	SMTPUser     string // SMTP_USER
+	SMTPPassword string // SMTP_PASSWORD
+	SMTPFrom     string // SMTP_FROM, e.g. "Freifunk <alert@example.org>"
+	SMTPTLS      string // SMTP_TLS: starttls (default), tls, none
+
+	TelegramToken string // TELEGRAM_TOKEN; Telegram channel enabled when set
+
+	MatrixHomeserver string // MATRIX_HOMESERVER, e.g. https://matrix.example.org
+	MatrixToken      string // MATRIX_TOKEN; Matrix channel enabled when set
+
+	Webhooks         bool // WEBHOOKS, default true
+	WebhookAllowHTTP bool // WEBHOOK_ALLOW_HTTP, default false
+}
+
+// Load reads the configuration from the environment.
+func Load() (Config, error) {
+	var errs []string
+	c := Config{
+		Listen:           str("LISTEN", ":8080", &errs),
+		MetricsListen:    str("METRICS_LISTEN", "", &errs),
+		BaseURL:          strings.TrimRight(str("BASE_URL", "", &errs), "/"),
+		DataURL:          str("DATA_URL", "", &errs),
+		DBPath:           str("DB_PATH", "/data/node-alert.sqlite3", &errs),
+		SiteName:         str("SITE_NAME", "Freifunk", &errs),
+		TimeZone:         str("TZ_NAME", "Europe/Berlin", &errs),
+		NodeURL:          str("NODE_URL", "", &errs),
+		PrivacyURL:       str("PRIVACY_URL", "", &errs),
+		ImprintURL:       str("IMPRINT_URL", "", &errs),
+		SMTPHost:         str("SMTP_HOST", "", &errs),
+		SMTPUser:         str("SMTP_USER", "", &errs),
+		SMTPPassword:     str("SMTP_PASSWORD", "", &errs),
+		SMTPFrom:         str("SMTP_FROM", "", &errs),
+		SMTPTLS:          str("SMTP_TLS", "starttls", &errs),
+		TelegramToken:    str("TELEGRAM_TOKEN", "", &errs),
+		MatrixHomeserver: strings.TrimRight(str("MATRIX_HOMESERVER", "", &errs), "/"),
+		MatrixToken:      str("MATRIX_TOKEN", "", &errs),
+	}
+	dur := func(dst *time.Duration, name string, def time.Duration) {
+		*dst = def
+		if v := str(name, "", &errs); v != "" {
+			d, err := time.ParseDuration(v)
+			if err != nil || d <= 0 {
+				errs = append(errs, name+": positive duration expected, e.g. 15m")
+				return
+			}
+			*dst = d
+		}
+	}
+	num := func(dst *int, name string, def int) {
+		*dst = def
+		if v := str(name, "", &errs); v != "" {
+			n, err := strconv.Atoi(v)
+			if err != nil || n <= 0 {
+				errs = append(errs, name+": positive integer expected")
+				return
+			}
+			*dst = n
+		}
+	}
+	flag := func(dst *bool, name string, def bool) {
+		*dst = def
+		if v := str(name, "", &errs); v != "" {
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				errs = append(errs, name+": true or false expected")
+				return
+			}
+			*dst = b
+		}
+	}
+	dur(&c.PollInterval, "POLL_INTERVAL", time.Minute)
+	dur(&c.OfflineAfter, "OFFLINE_AFTER", 15*time.Minute)
+	dur(&c.StaleAfter, "STALE_AFTER", 10*time.Minute)
+	dur(&c.MassOutageWindow, "MASS_OUTAGE_WINDOW", 10*time.Minute)
+	dur(&c.VerifyTTL, "VERIFY_TTL", 24*time.Hour)
+	num(&c.MassOutageMin, "MASS_OUTAGE_MIN", 10)
+	num(&c.MaxNodes, "MAX_NODES_PER_SUBSCRIBER", 20)
+	num(&c.SMTPPort, "SMTP_PORT", 587)
+	flag(&c.TrustProxy, "TRUST_PROXY", false)
+	flag(&c.Webhooks, "WEBHOOKS", true)
+	flag(&c.WebhookAllowHTTP, "WEBHOOK_ALLOW_HTTP", false)
+
+	c.MassOutageRatio = 0.2
+	if v := str("MASS_OUTAGE_RATIO", "", &errs); v != "" {
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil || f <= 0 || f > 1 {
+			errs = append(errs, "MASS_OUTAGE_RATIO: number in (0,1] expected")
+		} else {
+			c.MassOutageRatio = f
+		}
+	}
+
+	if k := str("DATA_KEY", "", &errs); k == "" {
+		errs = append(errs, "DATA_KEY is required (openssl rand -base64 32)")
+	} else if b, err := base64.StdEncoding.DecodeString(k); err != nil || len(b) < 32 {
+		errs = append(errs, "DATA_KEY: base64 of at least 32 bytes expected")
+	} else {
+		c.DataKey = b
+	}
+	if c.BaseURL == "" {
+		errs = append(errs, "BASE_URL is required")
+	}
+	if c.DataURL == "" {
+		errs = append(errs, "DATA_URL is required")
+	}
+	if c.SMTPHost != "" && c.SMTPFrom == "" {
+		errs = append(errs, "SMTP_FROM is required with SMTP_HOST")
+	}
+	switch c.SMTPTLS {
+	case "starttls", "tls", "none":
+	default:
+		errs = append(errs, "SMTP_TLS: starttls, tls or none expected")
+	}
+	if (c.MatrixHomeserver == "") != (c.MatrixToken == "") {
+		errs = append(errs, "MATRIX_HOMESERVER and MATRIX_TOKEN go together")
+	}
+	if p := os.Getenv("LOGO_FILE"); p != "" {
+		var err error
+		if c.Logo, c.LogoType, err = loadLogo(p); err != nil {
+			errs = append(errs, "LOGO_FILE: "+err.Error())
+		}
+	}
+	if _, err := time.LoadLocation(c.TimeZone); err != nil {
+		errs = append(errs, "TZ_NAME: "+err.Error())
+	}
+	if len(errs) > 0 {
+		return c, fmt.Errorf("config: %s", strings.Join(errs, "; "))
+	}
+	return c, nil
+}
+
+// str returns $NAME, else the trimmed content of the file $NAME_FILE, else def.
+func str(name, def string, errs *[]string) string {
+	if v, ok := os.LookupEnv(name); ok {
+		return v
+	}
+	if p := os.Getenv(name + "_FILE"); p != "" {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			*errs = append(*errs, name+"_FILE: "+err.Error())
+			return def
+		}
+		return strings.TrimSpace(string(b))
+	}
+	return def
+}
+
+const maxLogo = 512 << 10
+
+// loadLogo reads an SVG, PNG or WebP file; the type follows the extension and is verified.
+func loadLogo(path string) ([]byte, string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, "", err
+	}
+	if len(b) > maxLogo {
+		return nil, "", fmt.Errorf("larger than %d KiB", maxLogo>>10)
+	}
+	var typ string
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".svg":
+		typ = "image/svg+xml"
+		t := bytes.TrimSpace(bytes.TrimPrefix(b, []byte("\xef\xbb\xbf")))
+		if !bytes.HasPrefix(t, []byte("<svg")) && !bytes.HasPrefix(t, []byte("<?xml")) {
+			return nil, "", fmt.Errorf("not an SVG file")
+		}
+	case ".png":
+		typ = "image/png"
+	case ".webp":
+		typ = "image/webp"
+	default:
+		return nil, "", fmt.Errorf("extension must be .svg, .png or .webp")
+	}
+	if typ != "image/svg+xml" && http.DetectContentType(b) != typ {
+		return nil, "", fmt.Errorf("content does not match %s", typ)
+	}
+	return b, typ, nil
+}
