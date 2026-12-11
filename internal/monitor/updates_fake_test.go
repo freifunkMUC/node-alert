@@ -30,6 +30,20 @@ func (s *fakeStore) UpdateNotices(context.Context) (map[core.NoticeKey]string, e
 	return out, nil
 }
 
+func (s *fakeStore) UpdateOptIns(context.Context) (map[core.NoticeKey]bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[core.NoticeKey]bool{}
+	for node, subs := range s.subs {
+		for _, sub := range subs {
+			if sub.NotifyUpdates {
+				out[core.NoticeKey{SubscriberID: sub.ID, NodeID: node}] = true
+			}
+		}
+	}
+	return out, nil
+}
+
 func (s *fakeStore) PutUpdateNotice(_ context.Context, k core.NoticeKey, v string, _ time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

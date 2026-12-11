@@ -17,9 +17,10 @@ const maxLine = 4096
 
 // Manifest is the parsed sysupgrade manifest of one autoupdater branch.
 type Manifest struct {
-	Branch string
-	Date   time.Time // DATE header: when the manifest was generated
-	Images map[string]Version
+	Branch  string
+	Date    time.Time // DATE header: when the manifest was generated
+	Images  map[string]Version
+	Skipped int // image lines left out: unparsable or ambiguous version
 }
 
 // ImageName maps the model reported in meshviewer.json (/tmp/sysinfo/model) to
@@ -45,8 +46,10 @@ func ImageName(model string) string {
 // ParseManifest reads a manifest: KEY=VALUE header, blank line, "image version
 // sha256 size filename" lines, "---", signatures. Signatures are not verified
 // here (the transport is HTTPS from a fixed host); only their presence is
-// required, which catches truncated downloads. Any malformation rejects the
-// whole manifest.
+// required, which catches truncated downloads. A structural error rejects the
+// whole manifest; an image line with a version we cannot order is skipped
+// (counted in Skipped), and an image listed twice with incomparable versions is
+// dropped, so a single odd build does not switch off the whole branch.
 func ParseManifest(r io.Reader, branch string) (*Manifest, error) {
 	lr := &io.LimitedReader{R: r, N: MaxManifestBytes + 1}
 	sc := bufio.NewScanner(lr)
@@ -55,6 +58,7 @@ func ParseManifest(r io.Reader, branch string) (*Manifest, error) {
 	hdr := map[string]string{}
 	state := 0 // 0 header, 1 images, 2 signatures
 	sigs := 0
+	ambiguous := map[string]bool{}
 	for sc.Scan() {
 		line := strings.TrimRight(sc.Text(), "\r")
 		switch state {
@@ -80,14 +84,21 @@ func ParseManifest(r io.Reader, branch string) (*Manifest, error) {
 			if n, err := strconv.ParseInt(f[3], 10, 64); err != nil || n <= 0 || len(f[2]) != 64 {
 				return nil, errors.New("firmware: bad manifest line")
 			}
+			if ambiguous[f[0]] {
+				continue
+			}
 			v, err := ParseVersion(f[1])
 			if err != nil {
-				return nil, err
+				m.Skipped++
+				continue
 			}
 			if old, ok := m.Images[f[0]]; ok {
 				c, err := Compare(old, v)
 				if err != nil {
-					return nil, err
+					ambiguous[f[0]] = true
+					delete(m.Images, f[0])
+					m.Skipped++
+					continue
 				}
 				if c >= 0 {
 					continue

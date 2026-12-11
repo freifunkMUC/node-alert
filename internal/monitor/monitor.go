@@ -384,11 +384,36 @@ func (m *Monitor) updateNotices(ctx context.Context, snap core.Snapshot, ids []s
 		m.log.Error("load update notices failed", "err", err)
 		return
 	}
+	optins, err := m.st.UpdateOptIns(ctx)
+	if err != nil {
+		m.log.Error("load update opt-ins failed", "err", err)
+		return
+	}
+	// Retry counts only live while a notice is owed: drop the rest, so a later
+	// version starts with a fresh count.
+	owedKeys, owedNodes := map[core.NoticeKey]bool{}, map[string]bool{}
+	for k := range optins {
+		if info, ok := infos[k.NodeID]; ok {
+			if last, had := notices[k]; !had || firmware.Newer(last, info.Available) {
+				owedKeys[k], owedNodes[k.NodeID] = true, true
+			}
+		}
+	}
+	m.downMu.Lock()
+	for k := range m.updTries {
+		if !owedKeys[k] {
+			delete(m.updTries, k)
+		}
+	}
+	m.downMu.Unlock()
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, maxConcurrentSends)
 	var sent atomic.Int32
 	for _, n := range due {
 		info := infos[n.ID]
+		if !owedNodes[n.ID] {
+			continue // nobody opted in or everyone already has it: no decryption
+		}
 		subs, err := m.st.SubscribersForNode(ctx, n.ID)
 		if err != nil {
 			m.log.Error("load subscribers failed", "node", n.ID, "err", err)

@@ -687,6 +687,24 @@ func (s *SQLite) UpdateNotices(ctx context.Context) (map[core.NoticeKey]string, 
 	return out, rows.Err()
 }
 
+func (s *SQLite) UpdateOptIns(ctx context.Context) (map[core.NoticeKey]bool, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT x.subscriber_id, x.node_id FROM subscriptions x JOIN subscribers s ON s.id = x.subscriber_id WHERE s.notify_updates = 1`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[core.NoticeKey]bool{}
+	for rows.Next() {
+		var k core.NoticeKey
+		if err := rows.Scan(&k.SubscriberID, &k.NodeID); err != nil {
+			return nil, err
+		}
+		out[k] = true
+	}
+	return out, rows.Err()
+}
+
 // PutUpdateNotice only writes for existing subscriptions, so a subscriber
 // removed meanwhile leaves no row behind.
 func (s *SQLite) PutUpdateNotice(ctx context.Context, k core.NoticeKey, version string, now time.Time) error {

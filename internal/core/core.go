@@ -285,6 +285,9 @@ type Store interface {
 	SetNotifyUpdates(ctx context.Context, subscriberID int64, on bool) error
 	// UpdateNotices returns the firmware version last announced per subscription.
 	UpdateNotices(ctx context.Context) (map[NoticeKey]string, error)
+	// UpdateOptIns returns the subscriptions whose subscriber opted in to
+	// firmware notices; cheap (no decryption), used to skip nodes nobody wants.
+	UpdateOptIns(ctx context.Context) (map[NoticeKey]bool, error)
 	// PutUpdateNotice records that version was announced (or given up on).
 	PutUpdateNotice(ctx context.Context, k NoticeKey, version string, now time.Time) error
 	// PruneNodeStates deletes state rows of nodes nobody subscribes to.

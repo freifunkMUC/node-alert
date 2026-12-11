@@ -267,3 +267,32 @@ func TestNewValidates(t *testing.T) {
 		}
 	}
 }
+
+func TestParseManifestSkipsOddLines(t *testing.T) {
+	body := manifest("parker",
+		entry("a", "v2026.11.3-parker15"),
+		entry("b", "v2026.11.3-rc1-x"),
+		entry("c", "v2026.11.3"), entry("c", "v2026.11.3-parker1"),
+		entry("c", "v2026.11.4"))
+	m, err := ParseManifest(strings.NewReader(body), "parker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// b: unparsable; c: dropped once its versions turn out incomparable
+	if _, ok := m.Images["a"]; !ok || len(m.Images) != 1 || m.Skipped != 2 {
+		t.Errorf("images %v, skipped %d", m.Images, m.Skipped)
+	}
+}
+
+func TestServiceRefusesRedirectToOtherHost(t *testing.T) {
+	srv := httptest.NewTLSServer(http.NotFoundHandler())
+	defer srv.Close()
+	s, _ := newService(t, srv, "parker")
+	first, _ := http.NewRequest(http.MethodGet, srv.URL+"/parker/sysupgrade/parker.manifest", nil)
+	for target, want := range map[string]bool{srv.URL + "/other": true, "https://example.com/parker.manifest": false} {
+		next, _ := http.NewRequest(http.MethodGet, target, nil)
+		if err := s.client.CheckRedirect(next, []*http.Request{first}); (err == nil) != want {
+			t.Errorf("redirect to %s: allowed=%v, want %v", target, err == nil, want)
+		}
+	}
+}

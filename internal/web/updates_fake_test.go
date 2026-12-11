@@ -23,6 +23,10 @@ func (f *fakeStore) UpdateNotices(context.Context) (map[core.NoticeKey]string, e
 	return nil, nil
 }
 
+func (f *fakeStore) UpdateOptIns(context.Context) (map[core.NoticeKey]bool, error) {
+	return nil, nil
+}
+
 func (f *fakeStore) PutUpdateNotice(context.Context, core.NoticeKey, string, time.Time) error {
 	return nil
 }

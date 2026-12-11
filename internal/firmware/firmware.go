@@ -98,6 +98,9 @@ func New(cfg Config, log *slog.Logger) (*Service, error) {
 		if req.URL.Scheme != "https" {
 			return errors.New("redirect to non-https URL")
 		}
+		if len(via) > 0 && req.URL.Host != via[0].URL.Host {
+			return errors.New("redirect to another host")
+		}
 		return nil
 	}
 	return &Service{cfg: cfg, client: &c, log: log, mans: map[string]fetched{}}, nil
