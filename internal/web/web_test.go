@@ -535,10 +535,19 @@ func TestConfirmAndManage(t *testing.T) {
 		t.Errorf("manage page: %s", b)
 	}
 	e.code(t, "POST", loc+"/add", url.Values{"node": {"zzz"}}, 400)
+	e.code(t, "POST", loc+"/add", url.Values{"node": {"node"}}, 400) // Alpha-Node and beta-node
 	e.code(t, "POST", loc+"/add", url.Values{"node": {"00:11:22:33:44:55"}}, 303)
 	e.code(t, "POST", loc+"/add", url.Values{"node": {"aabbccddeeff"}}, 400) // MaxNodes 2
 	if ids, _ := e.st.NodeIDs(context.Background(), 1); len(ids) != 2 {
 		t.Errorf("ids %v", ids)
+	}
+	e.code(t, "POST", loc+"/remove", url.Values{"node": {"001122334455"}}, 303)
+	if ids, _ := e.st.NodeIDs(context.Background(), 1); len(ids) != 1 {
+		t.Errorf("ids %v", ids)
+	}
+	e.code(t, "POST", loc+"/add", url.Values{"node": {"BETA-node"}}, 303) // by name, case ignored
+	if ids, _ := e.st.NodeIDs(context.Background(), 1); len(ids) != 2 {
+		t.Errorf("add by name: ids %v", ids)
 	}
 	e.code(t, "POST", loc+"/remove", url.Values{"node": {"001122334455"}}, 303)
 	if ids, _ := e.st.NodeIDs(context.Background(), 1); len(ids) != 1 {

@@ -356,6 +356,35 @@ func (s *server) findNode(snap *core.Snapshot, q string) (core.Node, bool) {
 	return n, ok
 }
 
+// findByName resolves a hostname: an exact match (case ignored) wins, otherwise
+// a single partial match; hits is the number of candidates.
+func findByName(snap *core.Snapshot, q string) (core.Node, int) {
+	low := strings.ToLower(strings.TrimSpace(q))
+	if len(low) < 3 {
+		return core.Node{}, 0
+	}
+	var exact, part []core.Node
+	for _, n := range snap.Nodes {
+		h := strings.ToLower(n.Hostname)
+		switch {
+		case h == low:
+			exact = append(exact, n)
+		case strings.Contains(h, low):
+			part = append(part, n)
+		}
+	}
+	if len(exact) > 0 {
+		if len(exact) == 1 {
+			return exact[0], 1
+		}
+		return core.Node{}, len(exact)
+	}
+	if len(part) == 1 {
+		return part[0], 1
+	}
+	return core.Node{}, len(part)
+}
+
 func (s *server) online(snap *core.Snapshot, n core.Node) bool {
 	return snap.Timestamp.Sub(n.LastSeen) <= s.cfg.OfflineAfter
 }
@@ -835,10 +864,19 @@ func (s *server) manageAdd(w http.ResponseWriter, r *http.Request) {
 		s.msg(w, r, 400, "Ungültige Anfrage", "Die Anfrage konnte nicht gelesen werden.")
 		return
 	}
-	n, found := s.findNode(snap, r.PostForm.Get("node"))
+	q := r.PostForm.Get("node")
+	n, found := s.findNode(snap, q)
 	if !found {
-		s.msgBack(w, 400, "Knoten unbekannt", back, "Diesen Knoten gibt es nicht.")
-		return
+		var hits int
+		n, hits = findByName(snap, q)
+		switch {
+		case hits > 1:
+			s.msgBack(w, 400, "Mehrere Knoten", back, fmt.Sprintf("%d Knoten passen zu diesem Namen. Bitte gib die Knoten-ID oder MAC an.", hits))
+			return
+		case hits == 0:
+			s.msgBack(w, 400, "Knoten unbekannt", back, "Keinen Knoten mit dieser ID, MAC oder diesem Namen gefunden.")
+			return
+		}
 	}
 	ids, err := s.st.NodeIDs(r.Context(), sub.ID)
 	if err != nil {
