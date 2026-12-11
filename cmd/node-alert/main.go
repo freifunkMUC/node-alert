@@ -16,6 +16,7 @@ import (
 
 	"github.com/freifunkMUC/node-alert/internal/config"
 	"github.com/freifunkMUC/node-alert/internal/core"
+	"github.com/freifunkMUC/node-alert/internal/firmware"
 	"github.com/freifunkMUC/node-alert/internal/monitor"
 	"github.com/freifunkMUC/node-alert/internal/notify/email"
 	"github.com/freifunkMUC/node-alert/internal/notify/matrix"
@@ -83,7 +84,8 @@ func run(log *slog.Logger) error {
 	}
 	defer func() { _ = st.Close() }()
 
-	texts := core.Texts{Site: cfg.SiteName, Loc: loc, VerifyTTL: cfg.VerifyTTL, URLs: core.URLs{Base: cfg.BaseURL, NodeTemplate: cfg.NodeURL}}
+	texts := core.Texts{Site: cfg.SiteName, Loc: loc, VerifyTTL: cfg.VerifyTTL, HelpURL: cfg.FirmwareHelpURL,
+		URLs: core.URLs{Base: cfg.BaseURL, NodeTemplate: cfg.NodeURL}}
 	senders := map[core.Channel]core.Sender{}
 	var bot *telegram.Bot
 	if cfg.SMTPHost != "" {
@@ -123,16 +125,31 @@ func run(log *slog.Logger) error {
 	if cfg.MetricsListen != "" {
 		metrics = opsmetrics.New()
 	}
+	var fw *firmware.Service
+	if cfg.FirmwareManifestURL != "" {
+		fw, err = firmware.New(firmware.Config{
+			URLTemplate: cfg.FirmwareManifestURL, Branches: cfg.FirmwareBranches, DefaultBranch: cfg.FirmwareDefaultBranch,
+			Interval: cfg.FirmwareRefresh, Metrics: metrics,
+		}, log)
+		if err != nil {
+			return err
+		}
+	}
+	var updates core.UpdateChecker // stays a nil interface when disabled
+	if fw != nil {
+		updates = fw
+	}
 	mon := monitor.New(monitor.Config{
 		Interval: cfg.PollInterval, OfflineAfter: cfg.OfflineAfter, StaleAfter: cfg.StaleAfter,
 		MassOutageWindow: cfg.MassOutageWindow, MassOutageMin: cfg.MassOutageMin,
 		MassOutageRatio: cfg.MassOutageRatio, Metrics: metrics,
+		Updates: updates, UpdateOutdatedAfter: cfg.FirmwareOutdatedAfter,
 	}, st, source.New(cfg.DataURL, &http.Client{Timeout: time.Minute}), senders, texts, log)
 
 	handler := web.New(web.Config{
 		SiteName: cfg.SiteName, PrivacyURL: cfg.PrivacyURL, ImprintURL: cfg.ImprintURL,
 		MaxNodes: cfg.MaxNodes, VerifyTTL: cfg.VerifyTTL, OfflineAfter: cfg.OfflineAfter,
-		TrustProxy: cfg.TrustProxy, Logo: cfg.Logo, LogoType: cfg.LogoType,
+		TrustProxy: cfg.TrustProxy, Logo: cfg.Logo, LogoType: cfg.LogoType, Updates: updates,
 	}, st, senders, mon, texts, log)
 
 	srv := &http.Server{
@@ -152,9 +169,12 @@ func run(log *slog.Logger) error {
 		}
 	}
 
-	errc := make(chan error, 4)
+	errc := make(chan error, 5)
 	var bg sync.WaitGroup // monitor and bot must return before the store closes
 	bg.Go(func() { errc <- mon.Run(ctx) })
+	if fw != nil {
+		bg.Go(func() { errc <- fw.Run(ctx) })
+	}
 	if bot != nil {
 		bg.Go(func() { errc <- bot.Run(ctx) })
 	}
