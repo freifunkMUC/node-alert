@@ -592,7 +592,10 @@ func TestRunStopsOnCancel(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	cancel()
 	select {
-	case <-done:
+	case err := <-done:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run: %v", err)
+		}
 	case <-time.After(time.Second):
 		t.Fatal("Run did not stop")
 	}
