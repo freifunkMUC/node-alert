@@ -83,6 +83,10 @@ func (f *fakeStore) ConfirmPending(_ context.Context, t, addr, mt string, _ time
 		f.subs[sub.ID] = sub
 		f.nodes[sub.ID] = map[string]bool{}
 	}
+	if p.NotifyUpdates {
+		sub.NotifyUpdates = true
+		f.subs[sub.ID] = sub
+	}
 	for _, id := range p.NodeIDs {
 		f.nodes[sub.ID][id] = true
 	}

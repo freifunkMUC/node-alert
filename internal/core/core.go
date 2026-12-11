@@ -281,6 +281,12 @@ type Store interface {
 
 	NodeStates(ctx context.Context) (map[string]NodeState, error)
 	PutNodeState(ctx context.Context, s NodeState) error
+	// SetNotifyUpdates switches the firmware update opt-in of a subscriber.
+	SetNotifyUpdates(ctx context.Context, subscriberID int64, on bool) error
+	// UpdateNotices returns the firmware version last announced per subscription.
+	UpdateNotices(ctx context.Context) (map[NoticeKey]string, error)
+	// PutUpdateNotice records that version was announced (or given up on).
+	PutUpdateNotice(ctx context.Context, k NoticeKey, version string, now time.Time) error
 	// PruneNodeStates deletes state rows of nodes nobody subscribes to.
 	PruneNodeStates(ctx context.Context) (int, error)
 

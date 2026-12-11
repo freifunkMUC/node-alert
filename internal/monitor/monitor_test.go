@@ -22,10 +22,11 @@ import (
 
 // fakeStore is a minimal in-memory core.Store.
 type fakeStore struct {
-	mu     sync.Mutex
-	subs   map[string][]core.Subscriber // by node
-	states map[string]core.NodeState
-	puts   int
+	mu      sync.Mutex
+	subs    map[string][]core.Subscriber // by node
+	states  map[string]core.NodeState
+	puts    int
+	notices map[core.NoticeKey]string
 
 	expired []core.Pending  // returned (once) by DeleteExpiredPending
 	byAddr  map[string]bool // channel/address pairs with a subscriber
