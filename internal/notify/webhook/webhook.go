@@ -245,14 +245,21 @@ type nodeJSON struct {
 	LastSeen time.Time `json:"last_seen"`
 }
 
+type updateJSON struct {
+	Current   string `json:"current"`
+	Available string `json:"available"`
+	Branch    string `json:"branch"`
+}
+
 type payload struct {
-	Event     string    `json:"event"`
-	Subject   string    `json:"subject"`
-	Text      string    `json:"text"`
-	Node      *nodeJSON `json:"node"`
-	Since     *string   `json:"since"`
-	ActionURL string    `json:"action_url"`
-	Timestamp string    `json:"timestamp"`
+	Event     string      `json:"event"`
+	Subject   string      `json:"subject"`
+	Text      string      `json:"text"`
+	Node      *nodeJSON   `json:"node"`
+	Since     *string     `json:"since"`
+	Update    *updateJSON `json:"update,omitempty"`
+	ActionURL string      `json:"action_url"`
+	Timestamp string      `json:"timestamp"`
 }
 
 // Send POSTs the signed JSON message to the recipient's URL.
@@ -264,6 +271,9 @@ func (s *Sender) Send(ctx context.Context, r core.Recipient, m core.Message) err
 	}
 	if m.Node != nil {
 		p.Node = &nodeJSON{m.Node.ID, core.CleanHostname(m.Node.Hostname), core.CleanHostname(m.Node.Domain), m.Node.LastSeen.UTC()}
+	}
+	if m.Update != nil {
+		p.Update = &updateJSON{m.Update.Current, m.Update.Available, m.Update.Branch}
 	}
 	if !m.Since.IsZero() {
 		v := m.Since.UTC().Format(time.RFC3339)

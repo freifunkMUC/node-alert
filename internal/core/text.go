@@ -32,6 +32,8 @@ type Texts struct {
 	URLs URLs
 	// VerifyTTL is how long confirm links are valid (default 24h).
 	VerifyTTL time.Duration
+	// HelpURL optionally points to update instructions (firmware notices).
+	HelpURL string
 }
 
 func (t Texts) ts(x time.Time) string {
@@ -123,6 +125,29 @@ func (t Texts) Online(n Node, since, now time.Time, manageToken string) Message 
 	return Message{
 		Kind: EventOnline, Subject: t.Site + ": " + label(n) + " ist wieder online",
 		Text: text, Node: &n, Since: since,
+		ActionURL: t.URLs.Manage(manageToken), UnsubscribeURL: t.URLs.Unsubscribe(manageToken),
+	}
+}
+
+// Update reports a newer firmware for a node. Nodes with the autoupdater
+// switched on only get it when they stayed outdated long after the release.
+func (t Texts) Update(n Node, u UpdateInfo, now time.Time, manageToken string) Message {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Für Knoten %s ist eine neue Firmware verfügbar.\n\nAktuell: %s\nVerfügbar: %s (Zweig %s)\n\n",
+		label(n), u.Current, u.Available, u.Branch)
+	if n.Stats != nil && n.Stats.AutoupdaterEnabled {
+		fmt.Fprintf(&b, "Der automatische Aktualisierer ist eingeschaltet, hat die Firmware aber %d Tage nach der Veröffentlichung nicht installiert.",
+			int(now.Sub(u.Released).Hours()/24))
+	} else {
+		b.WriteString("Der automatische Aktualisierer ist auf diesem Knoten ausgeschaltet; die Firmware wird nicht von selbst installiert.")
+	}
+	if t.HelpURL != "" {
+		b.WriteString("\nAnleitung zum Aktualisieren: " + t.HelpURL)
+	}
+	b.WriteString(t.nodeLink(n) + t.footer(manageToken))
+	return Message{
+		Kind: EventUpdate, Subject: t.Site + ": neue Firmware für " + label(n),
+		Text: b.String(), Node: &n, Update: &u,
 		ActionURL: t.URLs.Manage(manageToken), UnsubscribeURL: t.URLs.Unsubscribe(manageToken),
 	}
 }

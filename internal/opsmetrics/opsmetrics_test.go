@@ -91,3 +91,25 @@ func TestNilRegistry(t *testing.T) {
 		t.Fatal(code)
 	}
 }
+
+func TestFirmwareMetrics(t *testing.T) {
+	r := New()
+	if _, body := scrape(t, r, fakeStore{}); strings.Contains(body, "node_alert_firmware") {
+		t.Error("firmware metrics exported although the feature never ran")
+	}
+	at := time.Unix(1700000000, 0)
+	r.Firmware("parker", true, at)
+	r.Firmware("parker", false, at.Add(time.Hour))
+	r.FirmwareStates(Updates{Current: 3, Available: 2, Unknown: 1})
+	_, body := scrape(t, r, fakeStore{})
+	for _, want := range []string{
+		`node_alert_firmware_fetches_total{branch="parker",result="ok"} 1`,
+		`node_alert_firmware_fetches_total{branch="parker",result="error"} 1`,
+		`node_alert_firmware_manifest_fetch_timestamp_seconds{branch="parker"} 1.7e+09`,
+		`node_alert_firmware_nodes{status="available"} 2`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing %s", want)
+		}
+	}
+}

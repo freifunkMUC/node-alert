@@ -274,3 +274,37 @@ func TestSendCleansNode(t *testing.T) {
 		t.Errorf("node = %+v", p.Node)
 	}
 }
+
+func TestSendUpdatePayload(t *testing.T) {
+	var gotBody []byte
+	var event string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotBody, _ = io.ReadAll(r.Body)
+		event = r.Header.Get("X-Node-Alert-Event")
+	}))
+	defer srv.Close()
+	s := New(Config{AllowPrivate: true}, quiet)
+	r := core.Recipient{Channel: core.ChannelWebhook, Address: srv.URL, Secret: "s"}
+	m := core.Message{Kind: core.EventUpdate, Node: &core.Node{ID: "aa0000000001", LastSeen: time.Now()},
+		Update: &core.UpdateInfo{Current: "v2025.12.3", Available: "v2026.11.3-parker15", Branch: "parker"}}
+	if err := s.Send(context.Background(), r, m); err != nil {
+		t.Fatal(err)
+	}
+	var p struct {
+		Event  string
+		Update struct{ Current, Available, Branch string }
+	}
+	if err := json.Unmarshal(gotBody, &p); err != nil {
+		t.Fatal(err)
+	}
+	if event != "update" || p.Event != "update" || p.Update.Current != "v2025.12.3" || p.Update.Available != "v2026.11.3-parker15" || p.Update.Branch != "parker" {
+		t.Errorf("payload %s", gotBody)
+	}
+	// Other events carry no update object.
+	if err := s.Send(context.Background(), r, core.Message{Kind: core.EventTest}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(gotBody), `"update"`) {
+		t.Errorf("update key in %s", gotBody)
+	}
+}
