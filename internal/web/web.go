@@ -49,6 +49,8 @@ type Config struct {
 	TrustProxy                       bool
 	Logo                             []byte // optional, shown in the navbar and served at /logo
 	LogoType                         string
+	// Updates enables the firmware update opt-in (nil: feature off, options hidden).
+	Updates core.UpdateChecker
 }
 
 type server struct {
@@ -94,6 +96,7 @@ func New(cfg Config, st core.Store, senders map[core.Channel]core.Sender, snaps 
 	mux.HandleFunc("GET /manage/{token}", s.manage)
 	mux.HandleFunc("POST /manage/{token}/remove", s.manageRemove)
 	mux.HandleFunc("POST /manage/{token}/add", s.manageAdd)
+	mux.HandleFunc("POST /manage/{token}/updates", s.manageUpdates)
 	mux.HandleFunc("POST /manage/{token}/test", s.manageTest)
 	mux.HandleFunc("POST /manage/{token}/rotate", s.manageRotate)
 	mux.HandleFunc("POST /manage/{token}/delete", s.manageDelete)
@@ -426,6 +429,7 @@ type indexData struct {
 	MaxNodes  int
 	Results   []nodeView
 	Channels  []channelOpt
+	Updates   bool // offer the firmware update opt-in
 }
 
 func (s *server) index(w http.ResponseWriter, _ *http.Request) {
@@ -443,7 +447,7 @@ func (s *server) search(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
-	d := indexData{Query: q, MaxNodes: s.cfg.MaxNodes, Channels: s.channels()}
+	d := indexData{Query: q, MaxNodes: s.cfg.MaxNodes, Channels: s.channels(), Updates: s.cfg.Updates != nil}
 	if len([]rune(q)) < 3 {
 		d.Error = "Bitte mindestens 3 Zeichen eingeben."
 		s.render(w, 200, "index", "Suche", d)
@@ -552,7 +556,8 @@ func (s *server) subscribe(w http.ResponseWriter, r *http.Request) {
 	for i, n := range nodes {
 		ids[i] = n.ID
 	}
-	p := core.Pending{Token: token, Recipient: rcpt, NodeIDs: ids, CreatedAt: now, ExpiresAt: now.Add(s.cfg.VerifyTTL)}
+	p := core.Pending{Token: token, Recipient: rcpt, NodeIDs: ids, CreatedAt: now, ExpiresAt: now.Add(s.cfg.VerifyTTL),
+		NotifyUpdates: s.cfg.Updates != nil && r.PostForm.Get("updates") == "1"}
 	if err := s.st.CreatePending(r.Context(), p); err != nil {
 		s.serverError(w, r, "create pending", err)
 		return
@@ -701,6 +706,7 @@ func maskAddress(r core.Recipient) string {
 }
 
 var notices = map[string]string{
+	"updates-on": "Firmware-Hinweise eingeschaltet.", "updates-off": "Firmware-Hinweise ausgeschaltet.",
 	"removed": "Knoten entfernt.", "scrape-revoked": "Prometheus-Token widerrufen.", "added": "Knoten hinzugefügt.", "tested": "Testnachricht gesendet.",
 	"rotated": "Neuer Verwalten-Link erzeugt und an deinen Kanal gesendet. Der alte Link und alle älteren Nachrichten mit Link sind ungültig.",
 }
@@ -760,6 +766,7 @@ func (s *server) manage(w http.ResponseWriter, r *http.Request) {
 	if sub.Channel == core.ChannelWebhook {
 		d["Secret"] = sub.Secret
 	}
+	d["Updates"], d["NotifyUpdates"] = s.cfg.Updates != nil, sub.NotifyUpdates
 	s.render(w, 200, "manage", "Verwalten", d)
 }
 
@@ -785,6 +792,32 @@ func (s *server) manageRemove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, manageURL(sub.ManageToken, "removed"), http.StatusSeeOther)
+}
+
+// manageUpdates switches the firmware update opt-in; "on" in the form enables it.
+func (s *server) manageUpdates(w http.ResponseWriter, r *http.Request) {
+	sub, ok := s.subscriberFor(w, r)
+	if !ok {
+		return
+	}
+	if s.cfg.Updates == nil {
+		s.msg(w, r, 404, "Nicht gefunden", "Diese Seite gibt es nicht.")
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		s.msg(w, r, 400, "Ungültige Anfrage", "Die Anfrage konnte nicht gelesen werden.")
+		return
+	}
+	on := r.PostForm.Get("updates") == "on"
+	if err := s.st.SetNotifyUpdates(r.Context(), sub.ID, on); err != nil {
+		s.serverError(w, r, "set notify updates", err)
+		return
+	}
+	m := "updates-off"
+	if on {
+		m = "updates-on"
+	}
+	http.Redirect(w, r, manageURL(sub.ManageToken, m), http.StatusSeeOther)
 }
 
 func (s *server) manageAdd(w http.ResponseWriter, r *http.Request) {
