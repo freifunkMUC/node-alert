@@ -56,6 +56,14 @@ type Config struct {
 
 	Webhooks         bool // WEBHOOKS, default true
 	WebhookAllowHTTP bool // WEBHOOK_ALLOW_HTTP, default false
+
+	// Firmware update notices are disabled unless FirmwareManifestURL is set.
+	FirmwareManifestURL   string        // FIRMWARE_MANIFEST_URL, https template with {branch}
+	FirmwareBranches      []string      // FIRMWARE_BRANCHES, comma separated, default "stable"
+	FirmwareDefaultBranch string        // FIRMWARE_DEFAULT_BRANCH, for nodes without a branch; default: first of the branches
+	FirmwareRefresh       time.Duration // FIRMWARE_REFRESH, default 1h
+	FirmwareOutdatedAfter time.Duration // FIRMWARE_OUTDATED_AFTER, default 0 (off): also notify nodes with autoupdater that lag this long
+	FirmwareHelpURL       string        // FIRMWARE_HELP_URL, update instructions linked in messages
 }
 
 // Load reads the configuration from the environment.
@@ -125,6 +133,36 @@ func Load() (Config, error) {
 	flag(&c.TrustProxy, "TRUST_PROXY", false)
 	flag(&c.Webhooks, "WEBHOOKS", true)
 	flag(&c.WebhookAllowHTTP, "WEBHOOK_ALLOW_HTTP", false)
+
+	c.FirmwareManifestURL = str("FIRMWARE_MANIFEST_URL", "", &errs)
+	c.FirmwareHelpURL = str("FIRMWARE_HELP_URL", "", &errs)
+	c.FirmwareDefaultBranch = str("FIRMWARE_DEFAULT_BRANCH", "", &errs)
+	for _, b := range strings.Split(str("FIRMWARE_BRANCHES", "stable", &errs), ",") {
+		if b = strings.TrimSpace(b); b != "" {
+			c.FirmwareBranches = append(c.FirmwareBranches, b)
+		}
+	}
+	dur(&c.FirmwareRefresh, "FIRMWARE_REFRESH", time.Hour)
+	if v := str("FIRMWARE_OUTDATED_AFTER", "", &errs); v != "" && v != "0" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < 0 {
+			errs = append(errs, "FIRMWARE_OUTDATED_AFTER: duration such as 336h, or 0 for off")
+		}
+		c.FirmwareOutdatedAfter = d
+	}
+	if c.FirmwareManifestURL != "" {
+		if len(c.FirmwareBranches) == 0 {
+			errs = append(errs, "FIRMWARE_BRANCHES: at least one branch expected")
+		} else if c.FirmwareDefaultBranch == "" {
+			c.FirmwareDefaultBranch = c.FirmwareBranches[0]
+		}
+		if !strings.HasPrefix(c.FirmwareManifestURL, "https://") || !strings.Contains(c.FirmwareManifestURL, "{branch}") {
+			errs = append(errs, "FIRMWARE_MANIFEST_URL: https URL containing {branch} expected")
+		}
+	}
+	if u := c.FirmwareHelpURL; u != "" && !strings.HasPrefix(u, "https://") && !strings.HasPrefix(u, "http://") {
+		errs = append(errs, "FIRMWARE_HELP_URL: http(s) URL expected")
+	}
 
 	c.MassOutageRatio = 0.2
 	if v := str("MASS_OUTAGE_RATIO", "", &errs); v != "" {

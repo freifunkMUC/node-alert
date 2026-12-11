@@ -155,6 +155,11 @@ func (s *server) writeMetrics(p *promtext.Writer, snap *core.Snapshot, ids []str
 				"model", st.Model, "firmware_base", st.FirmwareBase, "firmware_release", st.FirmwareRelease,
 				"autoupdater_enabled", strconv.FormatBool(st.AutoupdaterEnabled), "autoupdater_branch", st.AutoupdaterBranch), 1)
 		}
+		if s.cfg.Updates != nil {
+			if info, known := s.cfg.Updates.Check(n); known {
+				p.Sample("freifunk_node_update_available", g, "1 if a newer firmware than the node runs is available, else 0.", base, b2f(info.Available != ""))
+			}
+		}
 		for _, l := range s.linksOf(snap, id) {
 			peer, tp := l.Target, l.SourceTP
 			if l.Target == id {

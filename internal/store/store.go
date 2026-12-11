@@ -80,6 +80,16 @@ CREATE TABLE scrape_tokens (
 	token_idx     BLOB NOT NULL UNIQUE,
 	created_at    INTEGER NOT NULL
 );`,
+	// version 2: firmware update notices (opt-in flag, last announced version per subscription).
+	`ALTER TABLE subscribers ADD COLUMN notify_updates INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE pending ADD COLUMN notify_updates INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE update_notices (
+	subscriber_id INTEGER NOT NULL REFERENCES subscribers (id) ON DELETE CASCADE,
+	node_id       TEXT NOT NULL,
+	version       TEXT NOT NULL,
+	notified_at   INTEGER NOT NULL,
+	PRIMARY KEY (subscriber_id, node_id)
+);`,
 }
 
 const keyCheckField = "meta.keycheck"
@@ -219,7 +229,7 @@ func pendAAD(col string, tokenIdx []byte) string {
 	return "pending." + col + "\x00" + string(tokenIdx)
 }
 
-const subCols = `id, channel, address, address_idx, room_id, secret, manage_token, created_at, verified_at`
+const subCols = `id, channel, address, address_idx, room_id, secret, manage_token, created_at, verified_at, notify_updates`
 
 type scanner interface{ Scan(dest ...any) error }
 
@@ -230,8 +240,9 @@ func (s *SQLite) scanSubscriber(r scanner) (core.Subscriber, error) {
 		addr, addrIdx, room []byte
 		secret, manage      []byte
 		created, verified   sql.NullInt64
+		notify              int
 	)
-	if err := r.Scan(&sub.ID, &ch, &addr, &addrIdx, &room, &secret, &manage, &created, &verified); err != nil {
+	if err := r.Scan(&sub.ID, &ch, &addr, &addrIdx, &room, &secret, &manage, &created, &verified, &notify); err != nil {
 		return core.Subscriber{}, err
 	}
 	var err error
@@ -253,7 +264,15 @@ func (s *SQLite) scanSubscriber(r scanner) (core.Subscriber, error) {
 	sub.Channel = core.Channel(ch)
 	sub.CreatedAt = fromUnix(created)
 	sub.VerifiedAt = fromUnix(verified)
+	sub.NotifyUpdates = notify != 0
 	return sub, nil
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func (s *SQLite) CreatePending(ctx context.Context, p core.Pending) error {
@@ -279,10 +298,10 @@ func (s *SQLite) CreatePending(ctx context.Context, p core.Pending) error {
 		return err
 	}
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO pending (token_idx, channel, address, address_idx, room_id, secret, node_ids, created_at, expires_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO pending (token_idx, channel, address, address_idx, room_id, secret, node_ids, created_at, expires_at, notify_updates)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		tokIdx, string(p.Channel), addr, s.keys.addressIdx(string(p.Channel), p.Address),
-		room, secret, string(nodes), p.CreatedAt.Unix(), p.ExpiresAt.Unix())
+		room, secret, string(nodes), p.CreatedAt.Unix(), p.ExpiresAt.Unix(), b2i(p.NotifyUpdates))
 	if err != nil {
 		return fmt.Errorf("create pending: %w", err)
 	}
@@ -297,8 +316,9 @@ func (s *SQLite) scanPending(r scanner, token string) (core.Pending, error) {
 		tokIdx           []byte
 		addr, room, sec  []byte
 		created, expires int64
+		notify           int
 	)
-	if err := r.Scan(&tokIdx, &ch, &addr, &room, &sec, &nodes, &created, &expires); err != nil {
+	if err := r.Scan(&tokIdx, &ch, &addr, &room, &sec, &nodes, &created, &expires, &notify); err != nil {
 		return core.Pending{}, err
 	}
 	var err error
@@ -318,10 +338,11 @@ func (s *SQLite) scanPending(r scanner, token string) (core.Pending, error) {
 	}
 	p.CreatedAt = time.Unix(created, 0).UTC()
 	p.ExpiresAt = time.Unix(expires, 0).UTC()
+	p.NotifyUpdates = notify != 0
 	return p, nil
 }
 
-const pendingCols = `token_idx, channel, address, room_id, secret, node_ids, created_at, expires_at`
+const pendingCols = `token_idx, channel, address, room_id, secret, node_ids, created_at, expires_at, notify_updates`
 
 func (s *SQLite) GetPending(ctx context.Context, token string) (core.Pending, error) {
 	p, err := s.scanPending(s.db.QueryRowContext(ctx,
@@ -403,6 +424,13 @@ func (s *SQLite) ConfirmPending(ctx context.Context, token, address, manageToken
 			enc[1], enc[2], sub.ID); err != nil {
 			return core.Subscriber{}, err
 		}
+	}
+
+	if p.NotifyUpdates && !sub.NotifyUpdates {
+		if _, err := tx.ExecContext(ctx, `UPDATE subscribers SET notify_updates = 1 WHERE id = ?`, sub.ID); err != nil {
+			return core.Subscriber{}, err
+		}
+		sub.NotifyUpdates = true
 	}
 
 	if maxNodes > 0 {
@@ -620,14 +648,77 @@ func (s *SQLite) AddSubscription(ctx context.Context, subscriberID int64, nodeID
 }
 
 func (s *SQLite) RemoveSubscription(ctx context.Context, subscriberID int64, nodeID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM subscriptions WHERE subscriber_id = ? AND node_id = ?`, subscriberID, nodeID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM update_notices WHERE subscriber_id = ? AND node_id = ?`, subscriberID, nodeID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *SQLite) SetNotifyUpdates(ctx context.Context, subscriberID int64, on bool) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE subscribers SET notify_updates = ? WHERE id = ?`, b2i(on), subscriberID)
+	return err
+}
+
+func (s *SQLite) UpdateNotices(ctx context.Context) (map[core.NoticeKey]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT subscriber_id, node_id, version FROM update_notices`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[core.NoticeKey]string{}
+	for rows.Next() {
+		var k core.NoticeKey
+		var v string
+		if err := rows.Scan(&k.SubscriberID, &k.NodeID, &v); err != nil {
+			return nil, err
+		}
+		out[k] = v
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLite) UpdateOptIns(ctx context.Context) (map[core.NoticeKey]bool, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT x.subscriber_id, x.node_id FROM subscriptions x JOIN subscribers s ON s.id = x.subscriber_id WHERE s.notify_updates = 1`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[core.NoticeKey]bool{}
+	for rows.Next() {
+		var k core.NoticeKey
+		if err := rows.Scan(&k.SubscriberID, &k.NodeID); err != nil {
+			return nil, err
+		}
+		out[k] = true
+	}
+	return out, rows.Err()
+}
+
+// PutUpdateNotice only writes for existing subscriptions, so a subscriber
+// removed meanwhile leaves no row behind.
+func (s *SQLite) PutUpdateNotice(ctx context.Context, k core.NoticeKey, version string, now time.Time) error {
 	_, err := s.db.ExecContext(ctx,
-		`DELETE FROM subscriptions WHERE subscriber_id = ? AND node_id = ?`, subscriberID, nodeID)
+		`INSERT INTO update_notices (subscriber_id, node_id, version, notified_at)
+		 SELECT subscriber_id, node_id, ?, ? FROM subscriptions WHERE subscriber_id = ? AND node_id = ?
+		 ON CONFLICT(subscriber_id, node_id) DO UPDATE SET version = excluded.version, notified_at = excluded.notified_at`,
+		version, now.Unix(), k.SubscriberID, k.NodeID)
 	return err
 }
 
 func (s *SQLite) SubscribersForNode(ctx context.Context, nodeID string) ([]core.Subscriber, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT s.id, s.channel, s.address, s.address_idx, s.room_id, s.secret, s.manage_token, s.created_at, s.verified_at
+		`SELECT s.id, s.channel, s.address, s.address_idx, s.room_id, s.secret, s.manage_token, s.created_at, s.verified_at, s.notify_updates
 		 FROM subscribers s JOIN subscriptions x ON x.subscriber_id = s.id
 		 WHERE x.node_id = ? ORDER BY s.id`, nodeID)
 	if err != nil {
@@ -748,7 +839,7 @@ func (s *SQLite) ScrapeTokenCreated(ctx context.Context, subscriberID int64) (ti
 
 func (s *SQLite) SubscriberByScrapeToken(ctx context.Context, token string) (core.Subscriber, error) {
 	sub, err := s.scanSubscriber(s.db.QueryRowContext(ctx,
-		`SELECT s.id, s.channel, s.address, s.address_idx, s.room_id, s.secret, s.manage_token, s.created_at, s.verified_at
+		`SELECT s.id, s.channel, s.address, s.address_idx, s.room_id, s.secret, s.manage_token, s.created_at, s.verified_at, s.notify_updates
 		 FROM subscribers s JOIN scrape_tokens t ON t.subscriber_id = s.id WHERE t.token_idx = ?`,
 		s.keys.scrapeIdx(token)))
 	if err != nil {

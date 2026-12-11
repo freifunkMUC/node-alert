@@ -40,6 +40,13 @@
 <button type="submit" class="btn btn-primary">Hinzufügen</button></div></form>
 </div></div>
 
+{{if .D.Updates}}<div class="card shadow-sm mt-3"><div class="card-body">
+<h2 class="h5">Firmware-Hinweise</h2>
+<p class="small text-body-secondary">Eine Nachricht je neuer Firmware-Version, wenn bei einem deiner Knoten der automatische Aktualisierer ausgeschaltet ist (oder lange nach der Veröffentlichung nicht aktualisiert hat). Status: <strong>{{if .D.NotifyUpdates}}an{{else}}aus{{end}}</strong>.</p>
+<form method="post" action="/manage/{{.D.Token}}/updates"><input type="hidden" name="updates" value="{{if .D.NotifyUpdates}}off{{else}}on{{end}}">
+<button type="submit" class="btn btn-outline-secondary">{{if .D.NotifyUpdates}}Ausschalten{{else}}Einschalten{{end}}</button></form>
+</div></div>{{end}}
+
 <div class="card shadow-sm mt-3"><div class="card-body">
 <h2 class="h5">Prometheus</h2>
 <p class="small text-body-secondary">Metriken deiner Knoten (Status, Clients, Last, Links) für dein eigenes Prometheus, abrufbar mit einem persönlichen Token.</p>

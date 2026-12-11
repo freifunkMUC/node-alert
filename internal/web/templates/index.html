@@ -26,6 +26,9 @@
 <div class="mb-4"><label class="form-label" for="address">Adresse</label>
 <input class="form-control" type="text" id="address" name="address" autocomplete="off" aria-describedby="address-help">
 <div id="address-help" class="form-text">E-Mail-Adresse, Matrix-ID oder Webhook-URL, je nach Kanal. Bei Telegram leer lassen.</div></div>
+{{if .D.Updates}}<div class="form-check mb-4"><input class="form-check-input" type="checkbox" id="updates" name="updates" value="1" aria-describedby="updates-help">
+<label class="form-check-label" for="updates">Auch über neue Firmware informieren</label>
+<div id="updates-help" class="form-text">Eine Nachricht, wenn für einen deiner Knoten mit ausgeschaltetem automatischem Aktualisierer eine neuere Firmware erscheint. Standardmäßig aus; jederzeit änderbar.</div></div>{{end}}
 <button type="submit" class="btn btn-primary">Benachrichtigung anfordern</button>
 </div></form>
 {{else}}<div class="alert alert-info mt-3" role="status">Keine Knoten gefunden.</div>{{end}}{{end}}{{end}}

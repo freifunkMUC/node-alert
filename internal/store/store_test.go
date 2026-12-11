@@ -312,7 +312,7 @@ func TestReopenIdempotent(t *testing.T) {
 	_ = s.CreatePending(ctx, pend("t", core.ChannelEmail, "a@example.org", "n1"))
 	var v int
 	_ = s.db.QueryRow(`PRAGMA user_version`).Scan(&v)
-	if v != 1 {
+	if v != len(migrations) {
 		t.Fatalf("version %d", v)
 	}
 	var fk int
@@ -879,5 +879,120 @@ func TestRotateManageToken(t *testing.T) {
 	}
 	if _, err := s.RotateManageToken(ctx, 9999, "x"); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("unknown id: %v", err)
+	}
+}
+
+func TestNotifyUpdatesFlag(t *testing.T) {
+	s := open(t)
+	now := time.Now()
+	p := pend("t1", core.ChannelEmail, "a@example.org", "n1")
+	if err := s.CreatePending(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.GetPending(ctx, "t1"); got.NotifyUpdates {
+		t.Error("pending opted in by default")
+	}
+	sub, err := s.ConfirmPending(ctx, "t1", "", "m1", now, 20)
+	if err != nil || sub.NotifyUpdates {
+		t.Fatalf("default must be off: %v %+v", err, sub)
+	}
+	// A later request with the opt-in switches it on for the existing subscriber.
+	p2 := pend("t2", core.ChannelEmail, "a@example.org", "n2")
+	p2.NotifyUpdates = true
+	if err := s.CreatePending(ctx, p2); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.GetPending(ctx, "t2"); !got.NotifyUpdates {
+		t.Error("pending lost the opt-in")
+	}
+	if sub, err = s.ConfirmPending(ctx, "t2", "", "m2", now, 20); err != nil || !sub.NotifyUpdates {
+		t.Fatalf("opt-in not applied: %v %+v", err, sub)
+	}
+	// A request without the opt-in never switches it off.
+	if err := s.CreatePending(ctx, pend("t3", core.ChannelEmail, "a@example.org", "n3")); err != nil {
+		t.Fatal(err)
+	}
+	if sub, err = s.ConfirmPending(ctx, "t3", "", "m3", now, 20); err != nil || !sub.NotifyUpdates {
+		t.Fatalf("opt-in lost: %v %+v", err, sub)
+	}
+	if err := s.SetNotifyUpdates(ctx, sub.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.SubscriberByManageToken(ctx, sub.ManageToken); got.NotifyUpdates {
+		t.Error("opt-out not stored")
+	}
+	subs, _ := s.SubscribersForNode(ctx, "n1")
+	if len(subs) != 1 || subs[0].NotifyUpdates {
+		t.Errorf("SubscribersForNode flag: %+v", subs)
+	}
+	if err := s.SetNotifyUpdates(ctx, sub.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.SubscriberByManageToken(ctx, sub.ManageToken); !got.NotifyUpdates {
+		t.Error("opt-in not stored")
+	}
+}
+
+func TestUpdateNotices(t *testing.T) {
+	s := open(t)
+	now := time.Now()
+	if err := s.CreatePending(ctx, pend("t1", core.ChannelEmail, "a@example.org", "n1", "n2")); err != nil {
+		t.Fatal(err)
+	}
+	sub, err := s.ConfirmPending(ctx, "t1", "", "m1", now, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k1, k2 := core.NoticeKey{SubscriberID: sub.ID, NodeID: "n1"}, core.NoticeKey{SubscriberID: sub.ID, NodeID: "n2"}
+	for _, k := range []core.NoticeKey{k1, k2} {
+		if err := s.PutUpdateNotice(ctx, k, "v1", now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.PutUpdateNotice(ctx, k1, "v2", now); err != nil {
+		t.Fatal(err)
+	}
+	// Not subscribed: no row.
+	if err := s.PutUpdateNotice(ctx, core.NoticeKey{SubscriberID: sub.ID, NodeID: "n9"}, "v1", now); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.UpdateNotices(ctx)
+	if err != nil || len(got) != 2 || got[k1] != "v2" || got[k2] != "v1" {
+		t.Fatalf("notices %v %v", got, err)
+	}
+	if err := s.RemoveSubscription(ctx, sub.ID, "n2"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = s.UpdateNotices(ctx); len(got) != 1 {
+		t.Fatalf("notice survived RemoveSubscription: %v", got)
+	}
+	if err := s.DeleteSubscriber(ctx, sub.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = s.UpdateNotices(ctx); len(got) != 0 {
+		t.Fatalf("notices survived DeleteSubscriber: %v", got)
+	}
+}
+
+func TestMigrationFromV1(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	s, err := Open(path, testKeys(t, "k"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Roll the schema back to version 1 and reopen: the migration must apply cleanly.
+	for _, q := range []string{`DROP TABLE update_notices`, `ALTER TABLE subscribers DROP COLUMN notify_updates`,
+		`ALTER TABLE pending DROP COLUMN notify_updates`, `PRAGMA user_version = 1`} {
+		if _, err := s.db.Exec(q); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	_ = s.Close()
+	if s, err = Open(path, testKeys(t, "k")); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	if _, err := s.UpdateNotices(ctx); err != nil {
+		t.Fatal(err)
 	}
 }

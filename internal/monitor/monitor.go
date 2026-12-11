@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/freifunkMUC/node-alert/internal/core"
+	"github.com/freifunkMUC/node-alert/internal/firmware"
 	"github.com/freifunkMUC/node-alert/internal/opsmetrics"
 )
 
@@ -27,6 +28,11 @@ type Config struct {
 	MassOutageMin                                                     int
 	MassOutageRatio                                                   float64
 	Metrics                                                           *opsmetrics.Registry // optional
+	// Updates enables firmware update notices (nil: disabled). Nodes with the
+	// autoupdater switched off are reported at once, others only when still
+	// outdated UpdateOutdatedAfter after the release (0: never).
+	Updates             core.UpdateChecker
+	UpdateOutdatedAfter time.Duration
 }
 
 // Fetcher provides map snapshots.
@@ -45,12 +51,13 @@ type Monitor struct {
 	latest  atomic.Pointer[core.Snapshot]
 
 	// State below is only touched by Cycle, which never runs concurrently.
-	hist        map[string]seen      // node id -> last time seen online in an accepted snapshot
-	lastCount   int                  // node count of the last accepted snapshot
-	firstT      time.Time            // timestamp of the first accepted snapshot
-	dropRejects int                  // consecutive snapshots rejected for a node count drop
-	downSince   map[string]time.Time // node id -> start of the outage an online retry refers to
-	downMu      sync.Mutex           // guards downSince (send goroutines touch it)
+	hist        map[string]seen        // node id -> last time seen online in an accepted snapshot
+	lastCount   int                    // node count of the last accepted snapshot
+	firstT      time.Time              // timestamp of the first accepted snapshot
+	dropRejects int                    // consecutive snapshots rejected for a node count drop
+	downSince   map[string]time.Time   // node id -> start of the outage an online retry refers to
+	downMu      sync.Mutex             // guards downSince (send goroutines touch it)
+	updTries    map[core.NoticeKey]int // failed update-notice cycles per subscription
 }
 
 // seen is the in-memory history entry of a node.
@@ -67,7 +74,7 @@ func New(cfg Config, st core.Store, f Fetcher, senders map[core.Channel]core.Sen
 	if cfg.SendTimeout <= 0 {
 		cfg.SendTimeout = defaultSendTimeout
 	}
-	return &Monitor{cfg: cfg, st: st, f: f, senders: senders, texts: texts, log: log, hist: map[string]seen{}, downSince: map[string]time.Time{}}
+	return &Monitor{cfg: cfg, st: st, f: f, senders: senders, texts: texts, log: log, hist: map[string]seen{}, downSince: map[string]time.Time{}, updTries: map[core.NoticeKey]int{}}
 }
 
 // Latest returns the most recent snapshot, or nil before the first fetch.
@@ -318,6 +325,7 @@ func (m *Monitor) Cycle(ctx context.Context, now time.Time) error {
 	wg.Wait()
 	m.cfg.Metrics.Evaluated(len(ids), tally, len(domains), global, warm)
 	result = opsmetrics.CycleOK
+	m.updateNotices(ctx, snap, ids, global, domains, now)
 
 	if exp, err := m.st.DeleteExpiredPending(ctx, now); err != nil {
 		m.log.Error("delete expired pending failed", "err", err)
@@ -331,6 +339,136 @@ func (m *Monitor) Cycle(ctx context.Context, now time.Time) error {
 	m.log.Info("cycle done", "subscribed", len(ids), "offline_alerts", offlineN.Load(), "retries", retried.Load(),
 		"recoveries", onlineN.Load(), "suppressed", suppressed.Load(), "warm", warm)
 	return nil
+}
+
+// updateNotices announces newer firmware to subscribers who opted in, once per
+// (subscription, version). Like offline alerts it only runs on accepted data
+// and not for nodes in a mass outage; the notice is recorded after delivery.
+func (m *Monitor) updateNotices(ctx context.Context, snap core.Snapshot, ids []string, global bool, domains map[string]bool, now time.Time) {
+	if m.cfg.Updates == nil {
+		return
+	}
+	var tally opsmetrics.Updates
+	var due []core.Node
+	infos := map[string]core.UpdateInfo{}
+	for _, id := range ids {
+		n, ok := snap.Nodes[id]
+		if !ok || snap.Timestamp.Sub(n.LastSeen) > m.cfg.OfflineAfter {
+			continue
+		}
+		info, known := m.cfg.Updates.Check(n)
+		switch {
+		case !known:
+			tally.Unknown++
+		case info.Available == "":
+			tally.Current++
+		default:
+			tally.Available++
+			if global || domains[n.Domain] {
+				continue
+			}
+			autoupdater := n.Stats != nil && n.Stats.AutoupdaterEnabled
+			if autoupdater && (m.cfg.UpdateOutdatedAfter <= 0 || now.Sub(info.Released) < m.cfg.UpdateOutdatedAfter) {
+				continue
+			}
+			due = append(due, n)
+			infos[id] = info
+		}
+	}
+	m.cfg.Metrics.FirmwareStates(tally)
+	if len(due) == 0 {
+		return
+	}
+	notices, err := m.st.UpdateNotices(ctx)
+	if err != nil {
+		m.log.Error("load update notices failed", "err", err)
+		return
+	}
+	optins, err := m.st.UpdateOptIns(ctx)
+	if err != nil {
+		m.log.Error("load update opt-ins failed", "err", err)
+		return
+	}
+	// Retry counts only live while a notice is owed: drop the rest, so a later
+	// version starts with a fresh count.
+	owedKeys, owedNodes := map[core.NoticeKey]bool{}, map[string]bool{}
+	for k := range optins {
+		if info, ok := infos[k.NodeID]; ok {
+			if last, had := notices[k]; !had || firmware.Newer(last, info.Available) {
+				owedKeys[k], owedNodes[k.NodeID] = true, true
+			}
+		}
+	}
+	m.downMu.Lock()
+	for k := range m.updTries {
+		if !owedKeys[k] {
+			delete(m.updTries, k)
+		}
+	}
+	m.downMu.Unlock()
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, maxConcurrentSends)
+	var sent atomic.Int32
+	for _, n := range due {
+		info := infos[n.ID]
+		if !owedNodes[n.ID] {
+			continue // nobody opted in or everyone already has it: no decryption
+		}
+		subs, err := m.st.SubscribersForNode(ctx, n.ID)
+		if err != nil {
+			m.log.Error("load subscribers failed", "node", n.ID, "err", err)
+			continue
+		}
+		var owed []core.Subscriber
+		for _, sub := range subs {
+			last, had := notices[core.NoticeKey{SubscriberID: sub.ID, NodeID: n.ID}]
+			if _, ok := m.senders[sub.Channel]; ok && sub.NotifyUpdates && (!had || firmware.Newer(last, info.Available)) {
+				owed = append(owed, sub)
+			}
+		}
+		if len(owed) == 0 {
+			continue
+		}
+		sent.Add(1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, failed := m.sendAll(ctx, sem, owed, core.EventUpdate, func(sub core.Subscriber) core.Message {
+				return m.texts.Update(n, info, now, sub.ManageToken)
+			})
+			for _, sub := range owed {
+				k := core.NoticeKey{SubscriberID: sub.ID, NodeID: n.ID}
+				if slices.Contains(failed, sub.ID) {
+					// Retried next cycle; given up after maxAttempts like offline alerts.
+					if m.bumpTries(k) < maxAttempts {
+						continue
+					}
+					m.log.Warn("giving up update notice", "node", n.ID, "subscriber", sub.ID)
+				}
+				m.resetTries(k)
+				if err := m.st.PutUpdateNotice(ctx, k, info.Available, now); err != nil {
+					m.log.Error("store update notice failed", "node", n.ID, "err", err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if s := sent.Load(); s > 0 {
+		m.log.Info("update notices", "nodes", s)
+	}
+}
+
+func (m *Monitor) bumpTries(k core.NoticeKey) int {
+	m.downMu.Lock()
+	defer m.downMu.Unlock()
+	m.updTries[k]++
+	return m.updTries[k]
+}
+
+func (m *Monitor) resetTries(k core.NoticeKey) {
+	m.downMu.Lock()
+	defer m.downMu.Unlock()
+	delete(m.updTries, k)
 }
 
 // forget lets channels clean up after expired requests whose room nobody uses.
