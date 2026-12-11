@@ -37,6 +37,14 @@ const (
 // States are the node state counts of the last cycle.
 type States struct{ Online, Offline, Sent, Suppressed, Pending int }
 
+// Updates counts subscribed nodes by firmware status in the last cycle.
+type Updates struct{ Current, Available, Unknown int }
+
+type fwStat struct {
+	ok, failed uint64
+	lastOK     time.Time
+}
+
 type sendKey struct{ channel, kind, result string }
 
 // Registry holds the counters and gauges. All methods are safe for concurrent
@@ -56,6 +64,9 @@ type Registry struct {
 	outageDomain int
 	outageGlobal bool
 	warmup       bool
+	fw           map[string]*fwStat
+	updates      Updates
+	updatesSet   bool
 }
 
 // New creates a Registry.
@@ -70,6 +81,39 @@ func (r *Registry) Send(channel, kind, result string) {
 	}
 	r.mu.Lock()
 	r.sends[sendKey{channel, kind, result}]++
+	r.mu.Unlock()
+}
+
+// Firmware counts one manifest fetch of a branch.
+func (r *Registry) Firmware(branch string, ok bool, at time.Time) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.fw == nil {
+		r.fw = map[string]*fwStat{}
+	}
+	f := r.fw[branch]
+	if f == nil {
+		f = &fwStat{}
+		r.fw[branch] = f
+	}
+	if ok {
+		f.ok++
+		f.lastOK = at
+	} else {
+		f.failed++
+	}
+}
+
+// FirmwareStates records the firmware status of the subscribed nodes.
+func (r *Registry) FirmwareStates(u Updates) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.updates, r.updatesSet = u, true
 	r.mu.Unlock()
 }
 
@@ -160,6 +204,11 @@ func (r *Registry) write(p *promtext.Writer, stats core.StoreStats) {
 	last, lastOK, data := r.lastCycle, r.lastOK, r.dataTime
 	snapNodes, subscribed, states := r.snapNodes, r.subscribed, r.states
 	od, og, warm := r.outageDomain, r.outageGlobal, r.warmup
+	fw := make(map[string]fwStat, len(r.fw))
+	for k, v := range r.fw {
+		fw[k] = *v
+	}
+	upd, updSet := r.updates, r.updatesSet
 	r.mu.Unlock()
 
 	sort.Slice(sends, func(i, j int) bool {
@@ -195,6 +244,26 @@ func (r *Registry) write(p *promtext.Writer, stats core.StoreStats) {
 	g("node_alert_mass_outage_active", "Domains in mass outage (scope domain) or 0/1 (scope global).", promtext.Labels{"scope": "domain"}, float64(od))
 	g("node_alert_mass_outage_active", "Domains in mass outage (scope domain) or 0/1 (scope global).", promtext.Labels{"scope": "global"}, b2f(og))
 	g("node_alert_warmup", "1 while the history is too short for offline alerts.", nil, b2f(warm))
+
+	branches := make([]string, 0, len(fw))
+	for b := range fw {
+		branches = append(branches, b)
+	}
+	sort.Strings(branches)
+	for _, b := range branches {
+		l := func(res string) promtext.Labels { return promtext.Labels{"branch": b, "result": res} }
+		p.Sample("node_alert_firmware_fetches_total", "counter", "Firmware manifest fetches by branch and result.", l("ok"), float64(fw[b].ok))
+		p.Sample("node_alert_firmware_fetches_total", "counter", "Firmware manifest fetches by branch and result.", l("error"), float64(fw[b].failed))
+		g("node_alert_firmware_manifest_fetch_timestamp_seconds", "Unix time of the last successful manifest fetch.", promtext.Labels{"branch": b}, ts(fw[b].lastOK))
+	}
+	if updSet {
+		for _, s := range []struct {
+			name string
+			n    int
+		}{{"current", upd.Current}, {"available", upd.Available}, {"unknown", upd.Unknown}} {
+			g("node_alert_firmware_nodes", "Subscribed nodes by firmware status in the last cycle.", promtext.Labels{"status": s.name}, float64(s.n))
+		}
+	}
 
 	chans := make([]string, 0, len(stats.Subscribers))
 	for c := range stats.Subscribers {

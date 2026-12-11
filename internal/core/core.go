@@ -44,6 +44,9 @@ type Subscriber struct {
 	ManageToken string // secret for the manage page and one-click unsubscribe
 	CreatedAt   time.Time
 	VerifiedAt  time.Time
+	// NotifyUpdates opts in to firmware update notices for all of the
+	// subscriber's nodes (default off).
+	NotifyUpdates bool
 }
 
 // Pending is an unconfirmed subscription request.
@@ -53,6 +56,8 @@ type Pending struct {
 	NodeIDs   []string
 	CreatedAt time.Time
 	ExpiresAt time.Time
+	// NotifyUpdates is applied to the subscriber on confirmation (never switched off).
+	NotifyUpdates bool
 }
 
 // Node is one node as seen in the map data.
@@ -160,6 +165,27 @@ type NodeState struct {
 	RetryKind EventKind
 }
 
+// UpdateInfo is the result of a firmware check for one node.
+type UpdateInfo struct {
+	Current   string    // release the node runs, e.g. "v2026.11.3-parker16"
+	Available string    // newest release for the node; empty if it is up to date
+	Branch    string    // autoupdater branch the manifest belongs to
+	Released  time.Time // generation time of that manifest
+}
+
+// UpdateChecker decides whether a newer firmware exists for a node.
+type UpdateChecker interface {
+	// Check returns known=false whenever it is not certain (unknown model,
+	// unparsable version, no fresh manifest); nothing is reported then.
+	Check(n Node) (info UpdateInfo, known bool)
+}
+
+// NoticeKey identifies one subscriber's subscription to a node.
+type NoticeKey struct {
+	SubscriberID int64
+	NodeID       string
+}
+
 // EventKind is the type of a message.
 type EventKind string
 
@@ -168,17 +194,19 @@ const (
 	EventOffline EventKind = "offline"
 	EventOnline  EventKind = "online"
 	EventTest    EventKind = "test"
+	EventUpdate  EventKind = "update"
 )
 
 // Message is a rendered notification; every channel can deliver it as is.
 type Message struct {
 	Kind           EventKind
-	Subject        string    // short, used as email subject
-	Text           string    // plain text, complete with links
-	Node           *Node     // set for offline/online
-	Since          time.Time // offline/online: start of the offline period
-	ActionURL      string    // verify: confirm page; otherwise manage page
-	UnsubscribeURL string    // one-click unsubscribe (RFC 8058, POST); empty for verify
+	Subject        string      // short, used as email subject
+	Text           string      // plain text, complete with links
+	Node           *Node       // set for offline/online/update
+	Update         *UpdateInfo // set for update
+	Since          time.Time   // offline/online: start of the offline period
+	ActionURL      string      // verify: confirm page; otherwise manage page
+	UnsubscribeURL string      // one-click unsubscribe (RFC 8058, POST); empty for verify
 }
 
 // Sender delivers messages over one channel.
