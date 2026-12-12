@@ -120,6 +120,9 @@ type Snapshot struct {
 	// nil with a single unnamed source. Timestamp is then the fetch time of the
 	// cycle and every LastSeen is shifted onto it, see source.Multi.
 	Sources map[string]SourceInfo
+	// HeldNodes lists nodes of healthy sources whose time is unusable (empty or
+	// unparsable): they are kept, but their state must not change.
+	HeldNodes map[string]bool
 }
 
 // SourceInfo describes one source of a merged snapshot.
@@ -132,6 +135,9 @@ type SourceInfo struct {
 	Nodes     int  // nodes the source contributed
 	// Reason is one of the Held* codes while Held.
 	Reason string
+	// Unusable counts nodes without a usable last-seen time, InvalidIDs the
+	// entries skipped for an invalid node id.
+	Unusable, InvalidIDs int
 	// Timestamp is the generation time of the source's data (its own clock);
 	// zero if it never delivered any.
 	Timestamp time.Time

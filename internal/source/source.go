@@ -37,9 +37,10 @@ func cleanMAC(s string) string {
 
 // Fetcher downloads meshviewer.json from a fixed URL.
 type Fetcher struct {
-	url    string
-	client *http.Client
-	limit  int64 // body limit, default maxBody
+	url     string
+	client  *http.Client
+	limit   int64 // body limit, default maxBody
+	lenient bool  // Multi: tolerant times, nodes with unusable times are kept (see parseExtra)
 }
 
 // statusError is a non-200 response.
@@ -117,20 +118,74 @@ func parseTime(s string) (time.Time, error) {
 	return time.Parse("2006-01-02T15:04:05Z0700", s)
 }
 
+// naiveLayouts are timestamps without a zone (fractions are accepted when parsing).
+var naiveLayouts = []string{"2006-01-02T15:04:05", "2006-01-02 15:04:05"}
+
+// parseLenient also accepts fractional seconds (RFC 3339 and Z0700 style)
+// and timestamps without a zone, which are read as UTC and reported naive.
+func parseLenient(s string) (t time.Time, naive bool, err error) {
+	s = strings.TrimSpace(s)
+	if t, err = parseTime(s); err == nil {
+		return t, false, nil
+	}
+	for _, l := range naiveLayouts {
+		if t, err = time.Parse(l, s); err == nil {
+			return t, true, nil
+		}
+	}
+	return time.Time{}, false, errors.New("bad time")
+}
+
+// parseExtra reports what lenient parsing found besides the snapshot.
+type parseExtra struct {
+	naive    map[string]bool // ids whose time had no zone (read as UTC)
+	unusable map[string]bool // ids kept but without a usable time
+	invalid  int             // entries skipped for an invalid node id
+}
+
+func newExtra() *parseExtra {
+	return &parseExtra{naive: map[string]bool{}, unusable: map[string]bool{}}
+}
+
+// Offsets of naive times (a zone of the source) are only trusted within these bounds.
+const (
+	minNaiveOffset = 30 * time.Minute
+	maxNaiveOffset = 14 * time.Hour
+)
+
+// naiveOffset estimates the zone offset of a source's naive times: the newest
+// of them should be about the snapshot time. Returns 0 when they look like UTC.
+func naiveOffset(nodes map[string]core.Node, naive map[string]bool, ts time.Time) time.Duration {
+	var newest time.Time
+	for id := range naive {
+		if n, ok := nodes[id]; ok && n.LastSeen.After(newest) {
+			newest = n.LastSeen
+		}
+	}
+	if newest.IsZero() {
+		return 0
+	}
+	d := ts.Sub(newest)
+	if a := d.Abs(); a < minNaiveOffset || a > maxNaiveOffset {
+		return 0
+	}
+	return d.Round(15 * time.Minute)
+}
+
 // validators are the cache validators of the last successful response.
 type validators struct{ etag, lastModified string }
 
 // Fetch downloads and parses the data.
 func (f *Fetcher) Fetch(ctx context.Context) (core.Snapshot, error) {
-	snap, _, _, err := f.get(ctx, validators{})
+	snap, _, _, _, err := f.get(ctx, validators{})
 	return snap, err
 }
 
 // get is Fetch with a conditional request; notModified is true on 304.
-func (f *Fetcher) get(ctx context.Context, v validators) (snap core.Snapshot, nv validators, notModified bool, err error) {
+func (f *Fetcher) get(ctx context.Context, v validators) (snap core.Snapshot, x *parseExtra, nv validators, notModified bool, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.url, nil)
 	if err != nil {
-		return core.Snapshot{}, v, false, errors.New("source: invalid request")
+		return core.Snapshot{}, nil, v, false, errors.New("source: invalid request")
 	}
 	req.Header.Set("User-Agent", "node-alert")
 	if v.etag != "" {
@@ -143,38 +198,53 @@ func (f *Fetcher) get(ctx context.Context, v validators) (snap core.Snapshot, nv
 	if err != nil {
 		// url.Error would repeat the URL; keep only the cause.
 		if ctx.Err() != nil {
-			return core.Snapshot{}, v, false, ctx.Err()
+			return core.Snapshot{}, nil, v, false, ctx.Err()
 		}
-		return core.Snapshot{}, v, false, errors.New("source: request failed")
+		return core.Snapshot{}, nil, v, false, errors.New("source: request failed")
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusNotModified && (v.etag != "" || v.lastModified != "") {
-		return core.Snapshot{}, v, true, nil
+		return core.Snapshot{}, nil, v, true, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return core.Snapshot{}, v, false, &statusError{resp.StatusCode}
+		return core.Snapshot{}, nil, v, false, &statusError{resp.StatusCode}
 	}
-	snap, err = parse(io.LimitReader(resp.Body, f.limit))
+	snap, x, err = parseDoc(io.LimitReader(resp.Body, f.limit), f.lenient)
 	if err != nil {
-		return core.Snapshot{}, v, false, &parseError{err}
+		return core.Snapshot{}, nil, v, false, &parseError{err}
 	}
-	return snap, validators{resp.Header.Get("ETag"), resp.Header.Get("Last-Modified")}, false, nil
+	return snap, x, validators{resp.Header.Get("ETag"), resp.Header.Get("Last-Modified")}, false, nil
 }
 
 func parse(r io.Reader) (core.Snapshot, error) {
+	snap, _, err := parseDoc(r, false)
+	return snap, err
+}
+
+// parseDoc parses meshviewer.json or nodelist.json; lenient is for Multi.
+func parseDoc(r io.Reader, lenient bool) (core.Snapshot, *parseExtra, error) {
 	var doc rawDoc
+	x := newExtra()
 	if err := json.NewDecoder(r).Decode(&doc); err != nil {
-		return core.Snapshot{}, fmt.Errorf("source: decode: %w", err)
+		return core.Snapshot{}, nil, fmt.Errorf("source: decode: %w", err)
+	}
+	timeOf := func(s string) (time.Time, bool, error) {
+		if lenient {
+			return parseLenient(s)
+		}
+		t, err := parseTime(s)
+		return t, false, err
 	}
 	if doc.Timestamp == "" {
 		if doc.UpdatedAt != "" {
-			return parseNodelist(doc)
+			snap, err := parseNodelist(doc, lenient, x)
+			return snap, x, err
 		}
-		return core.Snapshot{}, errors.New("source: missing timestamp")
+		return core.Snapshot{}, nil, errors.New("source: missing timestamp")
 	}
-	ts, err := parseTime(doc.Timestamp)
+	ts, _, err := timeOf(doc.Timestamp)
 	if err != nil {
-		return core.Snapshot{}, fmt.Errorf("source: bad timestamp: %w", err)
+		return core.Snapshot{}, nil, fmt.Errorf("source: bad timestamp: %w", err)
 	}
 	snap := core.Snapshot{Timestamp: ts, Nodes: make(map[string]core.Node, len(doc.Nodes))}
 	skipped := 0
@@ -185,12 +255,18 @@ func parse(r io.Reader) (core.Snapshot, error) {
 		}
 		if !nodeIDRe.MatchString(n.NodeID) {
 			skipped++
+			x.invalid++
 			continue
 		}
-		seen, err := parseTime(n.LastSeen)
+		seen, naive, err := timeOf(n.LastSeen)
 		if err != nil {
-			skipped++
-			continue
+			if !lenient {
+				skipped++
+				continue
+			}
+			x.unusable[n.NodeID] = true // kept, but its state must not change
+		} else if naive {
+			x.naive[n.NodeID] = true
 		}
 		snap.Nodes[n.NodeID] = core.Node{
 			ID: n.NodeID, Hostname: core.CleanHostname(n.Hostname), Domain: core.CleanHostname(n.Domain), MAC: cleanMAC(n.MAC), LastSeen: seen,
@@ -200,7 +276,7 @@ func parse(r io.Reader) (core.Snapshot, error) {
 	snap.Mesh = meshNeighbours(doc, snap.Nodes, gateways)
 	snap.Links = knownLinks(doc, snap.Nodes)
 	slog.Debug("source: parsed", "nodes", len(snap.Nodes), "skipped", skipped)
-	return snap, nil
+	return snap, x, nil
 }
 
 // meshNeighbours builds the adjacency of non-VPN links between known non-gateway nodes.
@@ -325,8 +401,15 @@ const offlineLastSeen = 30 * 24 * time.Hour
 
 // parseNodelist maps a nodelist.json document (api.freifunk.net schema). It
 // carries no statistics or links; ids that are no hex node ids are skipped.
-func parseNodelist(doc rawDoc) (core.Snapshot, error) {
-	ts, err := parseTime(doc.UpdatedAt)
+func parseNodelist(doc rawDoc, lenient bool, x *parseExtra) (core.Snapshot, error) {
+	timeOf := func(s string) (time.Time, bool, error) {
+		if lenient {
+			return parseLenient(s)
+		}
+		t, err := parseTime(s)
+		return t, false, err
+	}
+	ts, _, err := timeOf(doc.UpdatedAt)
 	if err != nil {
 		return core.Snapshot{}, fmt.Errorf("source: bad updated_at: %w", err)
 	}
@@ -337,6 +420,7 @@ func parseNodelist(doc rawDoc) (core.Snapshot, error) {
 		id := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(raw), ":", ""))
 		if !nodeIDRe.MatchString(id) {
 			skipped++
+			x.invalid++
 			continue
 		}
 		var online, hasOnline bool
@@ -345,9 +429,12 @@ func parseNodelist(doc rawDoc) (core.Snapshot, error) {
 			online, hasOnline = onlineValue(n.Status.Online)
 			lastcontact, _ = n.Status.Lastcontact.(string)
 		}
-		seen, err := parseTime(lastcontact)
+		seen, naive, err := timeOf(lastcontact)
 		switch {
 		case err == nil:
+			if naive {
+				x.naive[id] = true
+			}
 		case !hasOnline:
 			unusable++ // neither a usable status nor a time: unknown, not offline
 			continue

@@ -243,7 +243,7 @@ func (m *Monitor) Cycle(ctx context.Context, now time.Time) error {
 				}
 			}
 			si, known := snap.Sources[src]
-			if src == "" || !known || si.Held {
+			if src == "" || !known || si.Held || (present && snap.HeldNodes[id]) {
 				if src == "" || !known {
 					unknownN++
 				} else {
@@ -442,7 +442,7 @@ func (m *Monitor) updateNotices(ctx context.Context, snap core.Snapshot, ids []s
 		if !ok || snap.Timestamp.Sub(n.LastSeen) > m.cfg.OfflineAfter {
 			continue
 		}
-		if multi && (!slices.Contains(m.cfg.FirmwareSources, n.Source) || snap.Sources[n.Source].Held) {
+		if multi && (!slices.Contains(m.cfg.FirmwareSources, n.Source) || snap.Sources[n.Source].Held || snap.HeldNodes[id]) {
 			continue
 		}
 		info, known := m.cfg.Updates.Check(n)
@@ -595,7 +595,7 @@ func (m *Monitor) updateHistory(snap core.Snapshot) {
 	T := snap.Timestamp
 	multi := snap.Multi()
 	for id, n := range snap.Nodes {
-		if multi && snap.Sources[n.Source].Held {
+		if multi && (snap.Sources[n.Source].Held || snap.HeldNodes[id]) {
 			continue
 		}
 		at := n.LastSeen
@@ -630,7 +630,7 @@ func (m *Monitor) outages(snap core.Snapshot) (bool, map[string]bool) {
 			continue
 		}
 		if multi {
-			if si, ok := snap.Sources[h.source]; !ok || si.Held {
+			if si, ok := snap.Sources[h.source]; !ok || si.Held || snap.HeldNodes[id] {
 				continue // no usable data of its source: neither base nor outage
 			}
 		}

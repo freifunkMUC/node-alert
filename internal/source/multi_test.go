@@ -289,6 +289,7 @@ func TestMultiStickyWinnerAndClamp(t *testing.T) {
 
 // exportServer serves a federation export document.
 type exportServer struct {
+	now    *time.Time // generated_at (@GEN@ in the body) is this time
 	mu     sync.Mutex
 	body   string
 	status int
@@ -317,7 +318,11 @@ func (e *exportServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("ETag", e.etag)
 	}
-	_, _ = io.WriteString(w, e.body)
+	gen := tT
+	if e.now != nil {
+		gen = *e.now
+	}
+	_, _ = io.WriteString(w, strings.ReplaceAll(e.body, "@GEN@", gen.Format(time.RFC3339)))
 }
 
 type xsrc struct {
@@ -326,6 +331,9 @@ type xsrc struct {
 	fail                string               // error class: the source is exported with ok=false
 	dataTS, lastSuccess *time.Time           // data_timestamp / last_success
 	nodes               map[string]time.Time // id -> lastseen
+	raw                 map[string]string    // id -> lastseen text, overrides nodes
+	naive               bool                 // lastseen without zone, as local time at naiveOff
+	naiveOff            time.Duration
 }
 
 func tp(t time.Time) *time.Time { return &t }
@@ -355,14 +363,22 @@ func exportJSON(version int, srcs ...xsrc) string {
 			if nb.Len() > 0 {
 				nb.WriteString(",")
 			}
-			fmt.Fprintf(&nb, `{"node_id":%q,"hostname":"n-%s","domain":"d","lastseen":%q,"source":%q}`, id, id, seen.Format(time.RFC3339), s.id)
+			text := seen.Format(time.RFC3339)
+			if s.naive {
+				text = seen.Add(s.naiveOff).Format("2006-01-02T15:04:05")
+			}
+			if r, ok := s.raw[id]; ok {
+				text = r
+			}
+			fmt.Fprintf(&nb, `{"node_id":%q,"hostname":"n-%s","domain":"d","lastseen":%q,"source":%q}`, id, id, text, s.id)
 		}
 	}
-	return fmt.Sprintf(`{"version":%d,"generated_at":"2026-12-12T12:00:00Z","sources":[%s],"nodes":[%s]}`, version, sb.String(), nb.String())
+	return fmt.Sprintf(`{"version":%d,"generated_at":"@GEN@","sources":[%s],"nodes":[%s]}`, version, sb.String(), nb.String())
 }
 
 func newFed(t *testing.T, now *time.Time, e *exportServer, mut func(*MultiConfig)) *Multi {
 	t.Helper()
+	e.now = now
 	srv := httptest.NewServer(e)
 	t.Cleanup(srv.Close)
 	cfg := MultiConfig{
@@ -381,7 +397,7 @@ func TestExportSplitsSourcesAndNormalisesClocks(t *testing.T) {
 	e.set(exportJSON(1,
 		// data_timestamp 4m behind the merge time: lastseen T-9m means 5m offline.
 		xsrc{id: "ffa", name: "Freifunk A", dataTS: tp(tT.Add(-4 * time.Minute)), nodes: map[string]time.Time{"aa0000000001": tT.Add(-9 * time.Minute)}},
-		// no data_timestamp: last_success is the fallback clock
+		// no data_timestamp: held, last_success is not a clock (a frozen source would look fresh)
 		xsrc{id: "ffb", name: "Freifunk B", lastSuccess: tp(tT.Add(-time.Minute)), nodes: map[string]time.Time{"bb0000000001": tT.Add(-time.Minute)}},
 		xsrc{id: "ffc", name: "Freifunk C", fail: "timeout", dataTS: tp(tT.Add(-time.Minute))},
 		xsrc{id: "ffd", name: "Freifunk D", dataTS: tp(tT.Add(-time.Hour)), nodes: map[string]time.Time{"dd0000000001": tT.Add(-time.Hour)}},
@@ -394,8 +410,8 @@ func TestExportSplitsSourcesAndNormalisesClocks(t *testing.T) {
 	if n := snap.Nodes["aa0000000001"]; n.Source != "ffa" || n.Community != "Freifunk A" || !n.LastSeen.Equal(tT.Add(-5*time.Minute)) {
 		t.Errorf("node a: %+v", n)
 	}
-	if snap.Nodes["bb0000000001"].Source != "ffb" || snap.Sources["ffb"].Held {
-		t.Errorf("last_success fallback: %+v", snap.Sources["ffb"])
+	if b := snap.Sources["ffb"]; !b.Held || b.Reason != "parse_error" {
+		t.Errorf("null data_timestamp must hold the source: %+v", b)
 	}
 	if c := snap.Sources["ffc"]; !c.Held || c.Reason != "fetch_failed" {
 		t.Errorf("failed source: %+v", c)
@@ -506,8 +522,17 @@ func TestExportPacingConditionalAndStaleLimit(t *testing.T) {
 	if snap, _ := m.Fetch(context.Background()); e.hits.Load() != 2 || snap.Sources["ffa"].Held {
 		t.Errorf("304: hits %d held %v", e.hits.Load(), snap.Sources["ffa"].Held)
 	}
+	// A producer that stopped (unchanged ETag, generated_at too old): export_failed.
 	now = tT.Add(16 * time.Minute)
-	if snap, _ := m.Fetch(context.Background()); !snap.Sources["ffa"].Held || snap.Sources["ffa"].Reason != "stale" {
+	if snap, _ := m.Fetch(context.Background()); snap.Sources["ffa"].Reason != "export_failed" {
+		t.Errorf("stuck export: %+v", snap.Sources["ffa"])
+	}
+	// A live export whose source data stopped (new ETag, fresh generated_at): stale.
+	e.mu.Lock()
+	e.etag = `"e2"`
+	e.mu.Unlock()
+	now = tT.Add(22 * time.Minute)
+	if snap, _ := m.Fetch(context.Background()); snap.Sources["ffa"].Reason != "stale" {
 		t.Errorf("beyond the limit: %+v", snap.Sources["ffa"])
 	}
 }
@@ -544,7 +569,7 @@ func TestExportGuardsAndCaps(t *testing.T) {
 
 func TestExportGzip(t *testing.T) {
 	now := tT
-	body := exportJSON(1, xsrc{id: "ffa", name: "A", dataTS: tp(tT), nodes: ids(2, tT)})
+	body := strings.ReplaceAll(exportJSON(1, xsrc{id: "ffa", name: "A", dataTS: tp(tT), nodes: ids(2, tT)}), "@GEN@", tT.Format(time.RFC3339))
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
 			t.Error("gzip not requested")
@@ -558,5 +583,106 @@ func TestExportGzip(t *testing.T) {
 	m := NewMulti(MultiConfig{Export: &ExportConfig{URL: srv.URL}, Client: &http.Client{}, StaleAfter: time.Hour, Now: func() time.Time { return now }, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if snap, err := m.Fetch(context.Background()); err != nil || len(snap.Nodes) != 2 {
 		t.Fatalf("%v %+v", err, snap.Sources)
+	}
+}
+
+func TestExportOldGeneratedAtRefused(t *testing.T) {
+	now := tT.Add(30 * time.Minute)
+	e := &exportServer{}
+	e.set(exportJSON(1, xsrc{id: "ffa", name: "A", dataTS: tp(now), nodes: ids(2, now)}), 0)
+	m := newFed(t, &now, e, nil)
+	e.now = tp(tT) // generated 30m ago although the limit is 15m
+	snap, _ := m.Fetch(context.Background())
+	if len(snap.Nodes) != 0 {
+		t.Errorf("nothing may be taken from a stuck export: %+v", snap.Sources)
+	}
+}
+
+func TestParseLenient(t *testing.T) {
+	want := time.Date(2026, 12, 12, 13, 0, 0, 0, time.UTC)
+	for in, naive := range map[string]bool{
+		"2026-12-12T13:00:00Z": false, "2026-12-12T13:00:00.999Z": false, "2026-12-12T14:00:00+01:00": false,
+		"2026-12-12T14:00:00+0100": false, "2026-12-12T14:00:00.9+0100": false,
+		"2026-12-12T13:00:00": true, "2026-12-12T13:00:00.99": true, "2026-12-12 13:00:00": true,
+	} {
+		got, n, err := parseLenient(in)
+		if err != nil || n != naive || got.Truncate(time.Second).UTC() != want {
+			t.Errorf("%q: %v naive=%v err=%v", in, got, n, err)
+		}
+	}
+	for _, in := range []string{"", "yesterday", "2026-12-12"} {
+		if _, _, err := parseLenient(in); err == nil {
+			t.Errorf("%q must fail", in)
+		}
+	}
+	// the strict parser of the single source is unchanged
+	if _, err := parseTime("2026-12-12T13:00:00"); err == nil {
+		t.Error("parseTime must stay strict")
+	}
+}
+
+func TestExportNaiveTimesGetZoneOffset(t *testing.T) {
+	for name, off := range map[string]time.Duration{"CET (+1h)": time.Hour, "behind (-2h)": -2 * time.Hour, "UTC": 0, "within 30m": 20 * time.Minute} {
+		now := tT
+		e := &exportServer{}
+		e.set(exportJSON(1, xsrc{id: "ffa", name: "A", dataTS: tp(tT), naive: true, naiveOff: off, nodes: map[string]time.Time{
+			"aa0000000001": tT.Add(-time.Minute), "aa0000000002": tT.Add(-30 * time.Minute)}}), 0)
+		m := newFed(t, &now, e, nil)
+		snap, _ := m.Fetch(context.Background())
+		a := snap.Nodes["aa0000000001"]
+		wantAge := time.Minute
+		if name == "within 30m" {
+			wantAge = 0 // read as UTC, not corrected, then clamped to the source time
+		}
+		if got := snap.Timestamp.Sub(a.LastSeen); got != wantAge || snap.Sources["ffa"].Held {
+			t.Errorf("%s: age %v, want %v (held %v)", name, got, wantAge, snap.Sources["ffa"].Held)
+		}
+		if b := snap.Nodes["aa0000000002"]; name != "within 30m" && snap.Timestamp.Sub(b.LastSeen) != 30*time.Minute {
+			t.Errorf("%s: second node age %v", name, snap.Timestamp.Sub(b.LastSeen))
+		}
+	}
+}
+
+func TestExportUnusableTimesAndInvalidIDs(t *testing.T) {
+	now := tT
+	e := &exportServer{}
+	nodes := idsAt(0, 12, tT)
+	nodes["not-a-node-id"] = tT
+	e.set(exportJSON(1,
+		xsrc{id: "ffa", name: "A", dataTS: tp(tT), nodes: nodes, raw: map[string]string{"aa0000000003": "", "aa0000000004": "yesterday"}},
+		xsrc{id: "ffb", name: "B", dataTS: tp(tT), nodes: idsAt(100, 12, tT), raw: map[string]string{"aa0000000064": "", "aa0000000065": "", "aa0000000066": ""}},
+	), 0)
+	m := newFed(t, &now, e, nil)
+	snap, _ := m.Fetch(context.Background())
+	a := snap.Sources["ffa"]
+	if a.Held || a.Unusable != 2 || a.InvalidIDs != 1 || a.Nodes != 12 || !snap.HeldNodes["aa0000000003"] || !snap.HeldNodes["aa0000000004"] || snap.HeldNodes["aa0000000001"] {
+		t.Errorf("a: %+v held nodes %v", a, snap.HeldNodes)
+	}
+	if _, ok := snap.Nodes["aa0000000003"]; !ok {
+		t.Error("a node with an unusable time must stay present")
+	}
+	if b := snap.Sources["ffb"]; !b.Held || b.Reason != "parse_error" {
+		t.Errorf("more than 20%% unusable must hold the source: %+v", b)
+	}
+}
+
+func TestExportSkippedSourcesLoggedOnce(t *testing.T) {
+	now := tT
+	e := &exportServer{}
+	e.set(exportJSON(1, xsrc{id: "ffmuc-1", community: "ffmuc", name: "M", dataTS: tp(tT), nodes: ids(1, tT)}, xsrc{id: "Bad ID", name: "X", dataTS: tp(tT)}), 0)
+	xf := &feed{}
+	xf.set(tT, idsAt(90, 1, tT))
+	xs := serveFeed(t, xf)
+	xs.Key = "ffmuc"
+	logs := &logBuf{}
+	m := newFed(t, &now, e, func(c *MultiConfig) {
+		c.Static, c.FederationInterval, c.Log = []Spec{xs}, 0, slog.New(slog.NewTextHandler(logs, nil))
+	})
+	for range 3 {
+		_, _ = m.Fetch(context.Background())
+	}
+	out := logs.String()
+	if strings.Count(out, "export source skipped") != 2 || !strings.Contains(out, "explicit source ffmuc") || !strings.Contains(out, "invalid source id") {
+		t.Errorf("logs: %s", out)
 	}
 }

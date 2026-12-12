@@ -168,3 +168,26 @@ func TestMultiNoHealthySourceIsStaleAndDataAgeIsSourceTime(t *testing.T) {
 }
 
 func strconvF(t time.Time) string { return strconv.FormatFloat(float64(t.UnixNano())/1e9, 'g', -1, 64) }
+
+func TestMultiNodeWithUnusableTimeGetsNoAlert(t *testing.T) {
+	e := newEnv()
+	e.st.sub("aa0000000001", 1, core.ChannelEmail)
+	e.cycle(t, msnap(t0, nil, mnode("aa0000000001", "a", t0)))
+	// lastseen turns empty for one cycle (kept present, held per node)
+	t1 := t0.Add(20 * time.Minute)
+	s := msnap(t1, nil, mnode("aa0000000001", "a", t1))
+	s.HeldNodes = map[string]bool{"aa0000000001": true}
+	n := s.Nodes["aa0000000001"]
+	n.LastSeen = time.Time{}
+	s.Nodes["aa0000000001"] = n
+	e.cycle(t, s)
+	if e.s.total() != 0 || !e.st.states["aa0000000001"].Online {
+		t.Fatalf("held node changed: %+v", e.st.states["aa0000000001"])
+	}
+	// back to normal: still online, nothing sent
+	t2 := t1.Add(time.Minute)
+	e.cycle(t, msnap(t2, nil, mnode("aa0000000001", "a", t2)))
+	if e.s.total() != 0 {
+		t.Error("no message expected")
+	}
+}

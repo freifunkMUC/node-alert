@@ -22,8 +22,9 @@ import (
 var exportIDRe = regexp.MustCompile(`^[a-z0-9_-]{1,64}$`)
 
 type exportDoc struct {
-	Version int `json:"version"`
-	Sources []struct {
+	Version     int    `json:"version"`
+	GeneratedAt string `json:"generated_at"`
+	Sources     []struct {
 		ID            string   `json:"id"`
 		Community     string   `json:"community"`
 		Keys          []string `json:"keys"`
@@ -84,38 +85,56 @@ func (m *Multi) fetchExport(ctx context.Context) (doc *exportDoc, nv validators,
 	if d.Version != 1 {
 		return nil, m.exportVal, false, fmt.Errorf("export: unsupported version %d", d.Version)
 	}
+	gen, _, err := parseLenient(d.GeneratedAt)
+	if err != nil {
+		return nil, m.exportVal, false, errors.New("export: missing or bad generated_at")
+	}
+	m.exportGen = gen
 	return &d, validators{resp.Header.Get("ETag"), resp.Header.Get("Last-Modified")}, false, nil
 }
 
 // refreshExport fetches the export when due and updates the federation
-// sources; if it cannot be read, all of them are held as export_failed.
+// sources; if it cannot be read or its producer is stuck (generated_at too
+// old), all of them are held as export_failed.
 func (m *Multi) refreshExport(ctx context.Context, explicit map[string]bool) {
 	now := m.cfg.Now()
-	if !m.exportAt.IsZero() && now.Sub(m.exportAt) < m.cfg.FederationInterval {
-		return
+	due := m.exportAt.IsZero() || now.Sub(m.exportAt) >= m.cfg.FederationInterval
+	var fetchErr error
+	if due {
+		m.exportAt = now
+		doc, nv, notModified, err := m.fetchExport(ctx)
+		switch {
+		case err != nil:
+			if ctx.Err() != nil {
+				return
+			}
+			fetchErr = err
+		case notModified:
+		case now.Sub(m.exportGen) > m.cfg.StaleAfter+m.cfg.FederationInterval:
+			fetchErr = fmt.Errorf("export: generated_at is stale (age %s)", now.Sub(m.exportGen).Round(time.Second))
+		default:
+			m.exportVal = nv
+			m.exportErr = nil
+			m.applyExport(doc, explicit)
+		}
+		if fetchErr != nil {
+			m.exportErr = fetchErr
+		} else if notModified {
+			m.exportErr = nil
+		}
 	}
-	m.exportAt = now
-	doc, nv, notModified, err := m.fetchExport(ctx)
-	switch {
-	case err != nil:
-		if ctx.Err() != nil {
-			return
+	err := m.exportErr
+	if err == nil && !m.exportGen.IsZero() && now.Sub(m.exportGen) > m.cfg.StaleAfter+m.cfg.FederationInterval {
+		err = fmt.Errorf("export: generated_at is stale (age %s)", now.Sub(m.exportGen).Round(time.Second))
+	}
+	for _, st := range m.states {
+		switch {
+		case !st.fed:
+		case err != nil:
+			st.fail(core.HeldExportFailed, err)
+		case st.errCode == core.HeldExportFailed:
+			st.err, st.errCode = nil, ""
 		}
-		for _, st := range m.states {
-			if st.fed {
-				st.fail(core.HeldExportFailed, err)
-			}
-		}
-		m.exportAt = now // retried after the interval
-	case notModified:
-		for _, st := range m.states {
-			if st.fed && st.errCode == core.HeldExportFailed {
-				st.err, st.errCode = nil, ""
-			}
-		}
-	default:
-		m.exportVal = nv
-		m.applyExport(doc, explicit)
 	}
 }
 
@@ -142,38 +161,48 @@ func errClass(s string) string {
 	return b.String()
 }
 
+// skipOnce logs a skipped export source when its reason is new or changed.
+func (m *Multi) skipOnce(id, reason string) {
+	if m.skipped[id] != reason {
+		m.skipped[id] = reason
+		m.cfg.Log.Info("export source skipped", "source", id, "reason", reason)
+	}
+}
+
 func (m *Multi) applyExport(doc *exportDoc, explicit map[string]bool) {
 	inc, exc := lowerSet(m.cfg.Export.Include), lowerSet(m.cfg.Export.Exclude)
-	nodes := map[string]map[string]core.Node{}
-	for _, n := range doc.Nodes {
-		id := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(n.NodeID), ":", ""))
-		if !nodeIDRe.MatchString(id) {
-			continue
-		}
-		seen, err := parseTime(n.LastSeen)
-		if err != nil {
-			continue
-		}
-		if nodes[n.Source] == nil {
-			nodes[n.Source] = map[string]core.Node{}
-		}
-		nodes[n.Source][id] = core.Node{ID: id, Hostname: core.CleanHostname(n.Hostname), Domain: core.CleanHostname(n.Domain), LastSeen: seen}
+	byID := map[string][]int{}
+	for i, n := range doc.Nodes {
+		byID[n.Source] = append(byID[n.Source], i)
 	}
 	present := map[string]bool{}
 	for _, src := range doc.Sources {
-		if !exportIDRe.MatchString(src.ID) || explicit[src.ID] {
+		if !exportIDRe.MatchString(src.ID) {
+			m.skipOnce(src.ID, "invalid source id")
+			continue
+		}
+		if explicit[src.ID] {
+			m.skipOnce(src.ID, "explicit source with the same key")
 			continue
 		}
 		keys := append([]string{src.Community}, src.Keys...)
-		skip, included := false, len(inc) == 0
+		skip, included, clash := false, len(inc) == 0, ""
 		for _, k := range keys {
 			k = strings.ToLower(k)
-			skip = skip || explicit[k] || exc[k]
+			if explicit[k] {
+				clash = k
+			}
+			skip = skip || exc[k]
 			included = included || inc[k]
+		}
+		if clash != "" {
+			m.skipOnce(src.ID, "explicit source "+clash)
+			continue
 		}
 		if skip || !included {
 			continue
 		}
+		delete(m.skipped, src.ID)
 		present[src.ID] = true
 		st := m.states[src.ID]
 		if st == nil || !st.fed {
@@ -185,25 +214,35 @@ func (m *Multi) applyExport(doc *exportDoc, explicit map[string]bool) {
 			st.fail(core.HeldFetchFailed, fmt.Errorf("source fetch failed in the export (%s)", errClass(src.Error)))
 			continue
 		}
+		// Only the document's own timestamp is a usable clock: last_success of a
+		// frozen source would make its old data look fresh.
 		var ts time.Time
-		for _, p := range []*string{src.DataTimestamp, src.LastSuccess} {
-			if p == nil {
-				continue
-			}
-			if t, err := parseTime(*p); err == nil {
-				ts = t
-				break
-			}
+		if src.DataTimestamp != nil {
+			ts, _, _ = parseLenient(*src.DataTimestamp)
 		}
 		if ts.IsZero() {
-			st.fail(core.HeldParseError, errors.New("export: source without data timestamp"))
+			st.fail(core.HeldParseError, errors.New("no data timestamp"))
 			continue
 		}
-		ns := nodes[src.ID]
-		if ns == nil {
-			ns = map[string]core.Node{}
+		snap := core.Snapshot{Timestamp: ts, Nodes: make(map[string]core.Node, len(byID[src.ID]))}
+		x := newExtra()
+		for _, i := range byID[src.ID] {
+			n := doc.Nodes[i]
+			id := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(n.NodeID), ":", ""))
+			if !nodeIDRe.MatchString(id) {
+				x.invalid++
+				continue
+			}
+			seen, naive, err := parseLenient(n.LastSeen)
+			switch {
+			case err != nil:
+				x.unusable[id] = true
+			case naive:
+				x.naive[id] = true
+			}
+			snap.Nodes[id] = core.Node{ID: id, Hostname: core.CleanHostname(n.Hostname), Domain: core.CleanHostname(n.Domain), LastSeen: seen}
 		}
-		m.accept(st, core.Snapshot{Timestamp: ts, Nodes: ns})
+		m.accept(st, snap, x)
 	}
 	for k, st := range m.states {
 		if st.fed && !present[k] {

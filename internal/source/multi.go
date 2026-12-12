@@ -62,20 +62,26 @@ type Multi struct {
 
 	exportAt  time.Time // start of the last export fetch attempt
 	exportVal validators
+	exportGen time.Time         // generated_at of the last export read
+	exportErr error             // outcome of the last export fetch
+	skipped   map[string]string // export sources skipped, with the reason (logged once)
 }
 
 type state struct {
-	spec    Spec
-	fed     bool // delivered by the federation export
-	f       *Fetcher
-	val     validators
-	good    *core.Snapshot       // last good parse, in the source's own clock
-	count   int                  // nodes of good
-	rejects int                  // consecutive count-drop rejections
-	err     error                // outcome of the last fetch
-	code    string               // last evaluated held reason ("" healthy), for transition logs
-	errCode string               // core.Held* code of err
-	ref     map[string]core.Node // ids of the previous data while good is nil (state recreated)
+	spec     Spec
+	fed      bool // delivered by the federation export
+	f        *Fetcher
+	val      validators
+	good     *core.Snapshot       // last good parse, in the source's own clock
+	count    int                  // nodes of good
+	rejects  int                  // consecutive count-drop rejections
+	err      error                // outcome of the last fetch
+	code     string               // last evaluated held reason ("" healthy), for transition logs
+	errCode  string               // core.Held* code of err
+	unusable map[string]bool      // ids of good without a usable time
+	invalid  int                  // entries of good skipped for an invalid id
+	naiveOff time.Duration        // zone offset applied to times without a zone
+	ref      map[string]core.Node // ids of the previous data while good is nil (state recreated)
 }
 
 // NewMulti returns a Multi; it fetches nothing until Fetch.
@@ -95,7 +101,7 @@ func NewMulti(cfg MultiConfig) *Multi {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	return &Multi{cfg: cfg, states: map[string]*state{}, winner: map[string]string{}}
+	return &Multi{cfg: cfg, states: map[string]*state{}, winner: map[string]string{}, skipped: map[string]string{}}
 }
 
 // Fetch fetches all sources and returns the merged snapshot. Unhealthy sources
@@ -112,6 +118,7 @@ func (m *Multi) Fetch(ctx context.Context) (core.Snapshot, error) {
 		st := m.states[sp.Key]
 		if st == nil || st.spec.URL != sp.URL || st.fed {
 			ns := &state{f: New(sp.URL, m.cfg.Client), code: initialCode}
+			ns.f.lenient = true
 			if st != nil { // same key, new URL: the old ids and count still guard the new data
 				ns.count, ns.ref, ns.code = st.count, st.idRef(), st.code
 			}
@@ -169,7 +176,7 @@ func (st *state) fail(code string, err error) { st.errCode, st.err = code, err }
 func (m *Multi) refresh(ctx context.Context, st *state) {
 	cctx, cancel := context.WithTimeout(ctx, m.cfg.Timeout)
 	defer cancel()
-	snap, nv, notModified, err := st.f.get(cctx, st.val)
+	snap, x, nv, notModified, err := st.f.get(cctx, st.val)
 	switch {
 	case err != nil:
 		var pe *parseError
@@ -181,7 +188,7 @@ func (m *Multi) refresh(ctx context.Context, st *state) {
 	case notModified:
 		st.err, st.errCode = nil, ""
 	default:
-		if m.accept(st, snap) {
+		if m.accept(st, snap, x) {
 			st.val = nv
 		}
 	}
@@ -189,7 +196,26 @@ func (m *Multi) refresh(ctx context.Context, st *state) {
 
 // accept applies the plausibility guards to freshly fetched data and, if it
 // passes, makes it the source's last good data.
-func (m *Multi) accept(st *state, snap core.Snapshot) bool {
+func (m *Multi) accept(st *state, snap core.Snapshot, x *parseExtra) bool {
+	if x != nil {
+		off := naiveOffset(snap.Nodes, x.naive, snap.Timestamp)
+		for id := range x.naive {
+			n := snap.Nodes[id]
+			n.LastSeen = n.LastSeen.Add(off)
+			snap.Nodes[id] = n
+		}
+		if off != st.naiveOff {
+			m.cfg.Log.Info("source times without zone: offset changed", "source", st.spec.Key, "from", st.naiveOff, "to", off)
+			st.naiveOff = off
+		}
+		if n := len(snap.Nodes); n >= minOverlapIDs && 5*len(x.unusable) > n {
+			st.fail(core.HeldParseError, fmt.Errorf("%d of %d nodes have no usable last-seen time", len(x.unusable), n))
+			return false
+		}
+		if len(x.unusable) != len(st.unusable) || x.invalid != st.invalid {
+			m.cfg.Log.Debug("source nodes skipped or held", "source", st.spec.Key, "unusable_time", len(x.unusable), "invalid_id", x.invalid)
+		}
+	}
 	n := len(snap.Nodes)
 	if st.fed && n > m.cfg.MaxNodesPerSource {
 		st.fail(core.HeldCap, fmt.Errorf("too many nodes (%d, limit %d)", n, m.cfg.MaxNodesPerSource))
@@ -224,6 +250,10 @@ func (m *Multi) accept(st *state, snap core.Snapshot) bool {
 	}
 	st.rejects = 0
 	st.good, st.ref, st.count, st.err, st.errCode = &snap, nil, n, nil, ""
+	st.unusable, st.invalid = nil, 0
+	if x != nil {
+		st.unusable, st.invalid = x.unusable, x.invalid
+	}
 	return true
 }
 
@@ -234,7 +264,7 @@ func (m *Multi) merge(work []*state, T time.Time) core.Snapshot {
 	sort.Slice(work, func(i, j int) bool { return work[i].spec.Key < work[j].spec.Key })
 	out := core.Snapshot{
 		Timestamp: T, Nodes: map[string]core.Node{}, Mesh: map[string][]string{},
-		Sources: make(map[string]core.SourceInfo, len(work)),
+		Sources: make(map[string]core.SourceInfo, len(work)), HeldNodes: map[string]bool{},
 	}
 	meshSets := map[string]map[string]bool{}
 	fedNodes := 0
@@ -262,19 +292,24 @@ func (m *Multi) merge(work []*state, T time.Time) core.Snapshot {
 			out.Sources[key] = info
 			continue
 		}
-		info.Nodes = len(st.good.Nodes)
+		info.Nodes, info.Unusable, info.InvalidIDs = len(st.good.Nodes), len(st.unusable), st.invalid
 		out.Sources[key] = info
 		shift := T.Sub(st.good.Timestamp)
 		for id, n := range st.good.Nodes {
 			n.Source, n.Community = key, st.spec.Name
-			if n.LastSeen.After(st.good.Timestamp) {
+			bad := st.unusable[id]
+			if bad || n.LastSeen.After(st.good.Timestamp) {
 				n.LastSeen = st.good.Timestamp // no LastSeen in the source's future
 			}
 			n.LastSeen = n.LastSeen.Add(shift)
 			if old, dup := out.Nodes[id]; dup {
 				dups[id] = true
 				oldHeld := out.Sources[old.Source].Held
+				oldBad := out.HeldNodes[id]
 				switch {
+				case bad && !oldBad:
+					continue // a usable time wins
+				case !bad && oldBad:
 				case m.winner[id] == old.Source && !oldHeld:
 					continue // sticky: the previous winner stays while healthy
 				case m.winner[id] == key && !held:
@@ -283,6 +318,11 @@ func (m *Multi) merge(work []*state, T time.Time) core.Snapshot {
 				}
 			}
 			out.Nodes[id] = n
+			if bad {
+				out.HeldNodes[id] = true
+			} else {
+				delete(out.HeldNodes, id)
+			}
 		}
 		for id, nbs := range st.good.Mesh {
 			if meshSets[id] == nil {
