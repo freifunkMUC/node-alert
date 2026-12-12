@@ -28,7 +28,7 @@ import (
 //go:embed templates/*.html
 var templateFS embed.FS
 
-//go:embed static/*.css
+//go:embed static/*.css static/favicon.ico
 var staticFS embed.FS
 
 const (
@@ -56,6 +56,8 @@ type Config struct {
 	TrustProxy                       bool
 	Logo                             []byte // optional, shown in the navbar and served at /logo
 	LogoType                         string
+	Favicon                          []byte // optional, replaces the built-in /favicon.ico
+	FaviconType                      string
 	// Updates enables the firmware update opt-in (nil: feature off, options hidden).
 	Updates core.UpdateChecker
 }
@@ -152,6 +154,16 @@ func (s *server) handler() http.Handler {
 		w.Header().Set("Content-Type", s.cfg.LogoType)
 		w.Header().Set("Cache-Control", "public, max-age=86400")
 		_, _ = w.Write(s.cfg.Logo)
+	})
+	mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, _ *http.Request) {
+		b, typ := s.cfg.Favicon, s.cfg.FaviconType
+		if len(b) == 0 {
+			b, _ = staticFS.ReadFile("static/favicon.ico")
+			typ = "image/x-icon"
+		}
+		w.Header().Set("Content-Type", typ)
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		_, _ = w.Write(b)
 	})
 	mux.HandleFunc("GET /static/{name}", func(w http.ResponseWriter, r *http.Request) {
 		b, err := staticFS.ReadFile("static/" + r.PathValue("name"))

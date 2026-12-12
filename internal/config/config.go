@@ -27,6 +27,8 @@ type Config struct {
 	ImprintURL    string        // IMPRINT_URL
 	Logo          []byte        // LOGO_FILE: path to an SVG, PNG or WebP (at most 512 KiB), read at startup
 	LogoType      string        // MIME type of Logo
+	Favicon       []byte        // FAVICON_FILE: path to an ICO, SVG or PNG (at most 512 KiB); default is built in
+	FaviconType   string        // MIME type of Favicon
 	PollInterval  time.Duration // POLL_INTERVAL, default 1m
 	OfflineAfter  time.Duration // OFFLINE_AFTER, default 15m
 	StaleAfter    time.Duration // STALE_AFTER, default 10m: skip cycles on older data
@@ -206,6 +208,12 @@ func Load() (Config, error) {
 			errs = append(errs, "LOGO_FILE: "+err.Error())
 		}
 	}
+	if p := os.Getenv("FAVICON_FILE"); p != "" {
+		var err error
+		if c.Favicon, c.FaviconType, err = loadImage(p, true); err != nil {
+			errs = append(errs, "FAVICON_FILE: "+err.Error())
+		}
+	}
 	if _, err := time.LoadLocation(c.TimeZone); err != nil {
 		errs = append(errs, "TZ_NAME: "+err.Error())
 	}
@@ -234,7 +242,10 @@ func str(name, def string, errs *[]string) string {
 const maxLogo = 512 << 10
 
 // loadLogo reads an SVG, PNG or WebP file; the type follows the extension and is verified.
-func loadLogo(path string) ([]byte, string, error) {
+func loadLogo(path string) ([]byte, string, error) { return loadImage(path, false) }
+
+// loadImage is loadLogo that also accepts .ico when ico is set.
+func loadImage(path string, ico bool) ([]byte, string, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, "", err
@@ -254,6 +265,11 @@ func loadLogo(path string) ([]byte, string, error) {
 		typ = "image/png"
 	case ".webp":
 		typ = "image/webp"
+	case ".ico":
+		if !ico {
+			return nil, "", fmt.Errorf("extension must be .svg, .png or .webp")
+		}
+		typ = "image/x-icon"
 	default:
 		return nil, "", fmt.Errorf("extension must be .svg, .png or .webp")
 	}

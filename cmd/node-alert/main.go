@@ -152,7 +152,7 @@ func run(log *slog.Logger) error {
 	handler := web.New(web.Config{
 		SiteName: cfg.SiteName, PrivacyURL: cfg.PrivacyURL, ImprintURL: cfg.ImprintURL,
 		MaxNodes: cfg.MaxNodes, VerifyTTL: cfg.VerifyTTL, OfflineAfter: cfg.OfflineAfter,
-		TrustProxy: cfg.TrustProxy, Logo: cfg.Logo, LogoType: cfg.LogoType, Updates: updates,
+		TrustProxy: cfg.TrustProxy, Logo: cfg.Logo, LogoType: cfg.LogoType, Favicon: cfg.Favicon, FaviconType: cfg.FaviconType, Updates: updates,
 	}, st, senders, mon, texts, log)
 
 	srv := &http.Server{

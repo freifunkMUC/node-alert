@@ -26,6 +26,7 @@ Everything is read from environment variables. `<NAME>_FILE` reads the value fro
 | `NODE_URL` | – | map link, `{id}` is replaced by the node ID |
 | `PRIVACY_URL`, `IMPRINT_URL` | – | footer links |
 | `LOGO_FILE` | – | path to an SVG, PNG or WebP logo (≤512 KiB) shown in the page header |
+| `FAVICON_FILE` | FFMUC icon | path to an ICO, SVG or PNG favicon (≤512 KiB) served at `/favicon.ico` |
 | `TZ_NAME` | `Europe/Berlin` | time zone in messages |
 | `POLL_INTERVAL` | `1m` | |
 | `OFFLINE_AFTER` | `15m` | |
