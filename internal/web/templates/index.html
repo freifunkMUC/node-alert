@@ -2,7 +2,7 @@
 <h1 class="h3">Knoten-Benachrichtigung</h1>
 <p class="text-body-secondary">Du erfährst, wenn dein Knoten offline geht. Suche ihn nach Name, Knoten-ID oder MAC-Adresse.</p>
 <details class="mb-3 small"><summary>Welche Daten werden gespeichert?</summary>
-<p class="mt-2 mb-0 text-body-secondary">Gespeichert werden die Adresse des Kanals (E-Mail, Telegram-Chat, Matrix-ID oder Webhook-URL), die Knoten-IDs und Zeitstempel. Beim Abbestellen wird alles gelöscht. Unbestätigte Anfragen verfallen automatisch.</p></details>
+<p class="mt-2 mb-0 text-body-secondary">Gespeichert werden die Adresse des Kanals (E-Mail, Telegram-Chat, Matrix-ID, Webhook- oder ntfy-Topic-URL), die Knoten-IDs und Zeitstempel. Beim Abbestellen wird alles gelöscht. Unbestätigte Anfragen verfallen automatisch.</p></details>
 <form method="get" action="/search" role="search">
 <label class="form-label" for="q">Knotenname, ID oder MAC (mindestens 3 Zeichen)</label>
 <div class="input-group"><input class="form-control" type="search" id="q" name="q" value="{{.D.Query}}" minlength="3" required>
@@ -25,7 +25,7 @@
 <select class="form-select" id="channel" name="channel">{{range .D.Channels}}<option value="{{.Key}}">{{.Label}}</option>{{end}}</select></div>
 <div class="mb-4"><label class="form-label" for="address">Adresse</label>
 <input class="form-control" type="text" id="address" name="address" autocomplete="off" aria-describedby="address-help">
-<div id="address-help" class="form-text">E-Mail-Adresse, Matrix-ID oder Webhook-URL, je nach Kanal. Bei Telegram leer lassen.</div></div>
+<div id="address-help" class="form-text">E-Mail-Adresse, Matrix-ID, Webhook-URL (Discord-Webhooks funktionieren direkt) oder ntfy-Topic-URL, je nach Kanal, z. B. https://ntfy.sh/dein-zufaelliges-topic (der Topic-Name ist das Geheimnis, wähle einen langen zufälligen). Bei Telegram leer lassen.</div></div>
 {{if .D.Updates}}<div class="form-check mb-4"><input class="form-check-input" type="checkbox" id="updates" name="updates" value="1" aria-describedby="updates-help">
 <label class="form-check-label" for="updates">Auch über neue Firmware informieren</label>
 <div id="updates-help" class="form-text">Eine Nachricht, wenn für einen deiner Knoten mit ausgeschaltetem automatischem Aktualisierer eine neuere Firmware erscheint. Standardmäßig aus; jederzeit änderbar.</div></div>{{end}}

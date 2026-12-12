@@ -115,6 +115,9 @@ func run(log *slog.Logger) error {
 	if cfg.Webhooks {
 		senders[core.ChannelWebhook] = webhook.New(webhook.Config{AllowHTTP: cfg.WebhookAllowHTTP}, log)
 	}
+	if cfg.Ntfy {
+		senders[core.ChannelNtfy] = webhook.NewNtfy(webhook.Config{AllowHTTP: cfg.WebhookAllowHTTP}, log)
+	}
 	enabled := make([]string, 0, len(senders))
 	for ch := range senders {
 		enabled = append(enabled, string(ch))
