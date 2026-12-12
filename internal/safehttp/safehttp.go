@@ -1,19 +1,12 @@
-// Package safehttp builds HTTP clients that only connect to public addresses.
-// The check runs at dial time on the resolved address, so it also defeats DNS
-// rebinding and applies to every redirect hop.
+// Package safehttp holds the dial-time guard that restricts connections to
+// public addresses (used for webhooks). The check runs on the resolved
+// address, so it also defeats DNS rebinding.
 package safehttp
 
 import (
 	"errors"
-	"net"
-	"net/http"
 	"net/netip"
-	"syscall"
-	"time"
 )
-
-// MaxRedirects is how many redirects a client from NewClient follows.
-const MaxRedirects = 3
 
 var blocked = mustPrefixes(
 	// IPv4
@@ -66,44 +59,4 @@ func Guard(network, address string) error {
 		return errors.New("safehttp: target address not allowed")
 	}
 	return nil
-}
-
-// GuardWeb is Guard that also allows only the ports 80 and 443.
-func GuardWeb(network, address string) error {
-	if err := Guard(network, address); err != nil {
-		return err
-	}
-	if ap, _ := netip.ParseAddrPort(address); ap.Port() != 80 && ap.Port() != 443 {
-		return errors.New("safehttp: port not allowed")
-	}
-	return nil
-}
-
-// NewClient returns a client for untrusted URLs: public addresses on ports 80
-// and 443 only, no proxy, at most MaxRedirects redirects (each hop is dialled
-// through the guard) and no https to http downgrade.
-func NewClient(timeout time.Duration) *http.Client {
-	d := &net.Dialer{
-		Timeout: timeout,
-		Control: func(network, address string, _ syscall.RawConn) error { return GuardWeb(network, address) },
-	}
-	return &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			Proxy:                 nil,
-			DialContext:           d.DialContext,
-			TLSHandshakeTimeout:   timeout,
-			ResponseHeaderTimeout: timeout,
-			DisableKeepAlives:     true,
-		},
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) > MaxRedirects {
-				return errors.New("too many redirects")
-			}
-			if via[len(via)-1].URL.Scheme == "https" && req.URL.Scheme != "https" {
-				return errors.New("redirect from https to http")
-			}
-			return nil
-		},
-	}
 }

@@ -479,16 +479,28 @@ func (s *server) communities(snap *core.Snapshot, sel string) ([]communityOpt, s
 	if !s.cfg.MultiSource || snap == nil || !snap.Multi() {
 		return nil, ""
 	}
-	opts := make([]communityOpt, 0, len(snap.Sources))
+	// Sources of one community (federation) share one option.
+	byGroup := map[string]*communityOpt{}
+	labelKey := map[string]string{}
 	valid := ""
 	for k, si := range snap.Sources {
 		if si.Nodes == 0 {
 			continue
 		}
-		if k == sel {
-			valid = k
+		g := snap.Group(k)
+		if g == sel {
+			valid = g
 		}
-		opts = append(opts, communityOpt{Key: k, Label: snap.SourceLabel(k), Selected: k == sel})
+		if o := byGroup[g]; o == nil {
+			byGroup[g] = &communityOpt{Key: g, Label: snap.SourceLabel(k), Selected: g == sel}
+			labelKey[g] = k
+		} else if k < labelKey[g] {
+			o.Label, labelKey[g] = snap.SourceLabel(k), k
+		}
+	}
+	opts := make([]communityOpt, 0, len(byGroup))
+	for _, o := range byGroup {
+		opts = append(opts, *o)
 	}
 	sort.Slice(opts, func(i, j int) bool {
 		a, b := strings.ToLower(opts[i].Label), strings.ToLower(opts[j].Label)
@@ -575,7 +587,7 @@ func (s *server) search(w http.ResponseWriter, r *http.Request) {
 	id, low := normID(q), strings.ToLower(q)
 	var hits []core.Node
 	for _, n := range snap.Nodes {
-		if comm != "" && n.Source != comm {
+		if comm != "" && snap.Group(n.Source) != comm {
 			continue
 		}
 		if n.ID == id || (n.MAC != "" && normID(n.MAC) == id) || strings.Contains(strings.ToLower(n.Hostname), low) {

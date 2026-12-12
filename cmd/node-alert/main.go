@@ -16,7 +16,6 @@ import (
 
 	"github.com/freifunkMUC/node-alert/internal/config"
 	"github.com/freifunkMUC/node-alert/internal/core"
-	"github.com/freifunkMUC/node-alert/internal/federation"
 	"github.com/freifunkMUC/node-alert/internal/firmware"
 	"github.com/freifunkMUC/node-alert/internal/monitor"
 	"github.com/freifunkMUC/node-alert/internal/notify/email"
@@ -24,7 +23,6 @@ import (
 	"github.com/freifunkMUC/node-alert/internal/notify/telegram"
 	"github.com/freifunkMUC/node-alert/internal/notify/webhook"
 	"github.com/freifunkMUC/node-alert/internal/opsmetrics"
-	"github.com/freifunkMUC/node-alert/internal/safehttp"
 	"github.com/freifunkMUC/node-alert/internal/source"
 	"github.com/freifunkMUC/node-alert/internal/store"
 	"github.com/freifunkMUC/node-alert/internal/web"
@@ -220,7 +218,7 @@ func run(log *slog.Logger) error {
 }
 
 // newFetcher is a single Fetcher for DATA_URL, otherwise a Multi over SOURCES
-// and the federation directory (fetched through the SSRF-guarded client).
+// and the federation export of a freifunk-map-modern instance.
 func newFetcher(cfg config.Config, log *slog.Logger) monitor.Fetcher {
 	trusted := &http.Client{Timeout: time.Minute}
 	if cfg.DataURL != "" {
@@ -231,14 +229,9 @@ func newFetcher(cfg config.Config, log *slog.Logger) monitor.Fetcher {
 		mc.Static = append(mc.Static, source.Spec{Key: s.Key, URL: s.URL})
 	}
 	if cfg.Federation {
-		safe := safehttp.NewClient(time.Minute)
-		mc.SafeClient = safe
 		mc.FederationInterval = cfg.FederationInterval
 		mc.MaxNodesPerSource, mc.MaxNodesFederation = cfg.FederationMaxNodesPerSource, cfg.FederationMaxNodes
-		mc.Directory = &federation.Directory{
-			URL: cfg.FederationURL, Client: safe, Refresh: cfg.FederationRefresh,
-			Include: cfg.FederationInclude, Exclude: cfg.FederationExclude, Log: log,
-		}
+		mc.Export = &source.ExportConfig{URL: cfg.FederationURL, Include: cfg.FederationInclude, Exclude: cfg.FederationExclude}
 	}
 	return source.NewMulti(mc)
 }

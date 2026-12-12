@@ -124,9 +124,12 @@ type Snapshot struct {
 
 // SourceInfo describes one source of a merged snapshot.
 type SourceInfo struct {
-	Name  string // display name, e.g. the community name; may be empty
-	Held  bool   // data unusable this cycle: node states must not change
-	Nodes int    // nodes the source contributed
+	Name string // display name, e.g. the community name; may be empty
+	// Community is the community key (federation); several sources of one
+	// community share it. Empty: the source key itself.
+	Community string
+	Held      bool // data unusable this cycle: node states must not change
+	Nodes     int  // nodes the source contributed
 	// Reason is one of the Held* codes while Held.
 	Reason string
 	// Timestamp is the generation time of the source's data (its own clock);
@@ -136,19 +139,28 @@ type SourceInfo struct {
 
 // Reasons a source is held.
 const (
-	HeldFetchFailed = "fetch_failed"
-	HeldParseError  = "parse_error"
-	HeldStale       = "stale"
-	HeldFuture      = "future"
-	HeldRejected    = "rejected" // node count drop or id overlap too low
-	HeldCap         = "cap"      // node limits of the federation
+	HeldFetchFailed  = "fetch_failed"
+	HeldParseError   = "parse_error"
+	HeldStale        = "stale"
+	HeldFuture       = "future"
+	HeldRejected     = "rejected"      // node count drop or id overlap too low
+	HeldCap          = "cap"           // node limits of the federation
+	HeldExportFailed = "export_failed" // the federation export could not be read
 )
 
 // HeldReasons lists all Held* codes.
-var HeldReasons = []string{HeldFetchFailed, HeldParseError, HeldStale, HeldFuture, HeldRejected, HeldCap}
+var HeldReasons = []string{HeldFetchFailed, HeldParseError, HeldStale, HeldFuture, HeldRejected, HeldCap, HeldExportFailed}
 
 // Multi reports whether the snapshot merges several named sources.
 func (s *Snapshot) Multi() bool { return s != nil && s.Sources != nil }
+
+// Group returns the community key of a source, falling back to the source key.
+func (s *Snapshot) Group(key string) string {
+	if c := s.Sources[key].Community; c != "" {
+		return c
+	}
+	return key
+}
 
 // SourceLabel returns the display name of a source, falling back to its key.
 func (s *Snapshot) SourceLabel(key string) string {

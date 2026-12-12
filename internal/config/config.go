@@ -37,11 +37,10 @@ type Config struct {
 	// Several communities (all optional, DATA_URL excludes them).
 	Sources                     []SourceSpec      // SOURCES: key=url,key=url
 	SourceNodeURLs              map[string]string // SOURCE_<KEY>_NODE_URL, keyed by core.TemplateKey
-	Federation                  bool              // FEDERATION: discover communities from the Freifunk directory
+	Federation                  bool              // FEDERATION: read the sources of a freifunk-map-modern federation export
 	FederationURL               string            // FEDERATION_URL
-	FederationRefresh           time.Duration     // FEDERATION_REFRESH, default 6h: directory refresh
 	FederationInterval          time.Duration     // FEDERATION_INTERVAL, default 5m: fetch pace of federation sources
-	FederationInclude           []string          // FEDERATION_INCLUDE: community keys
+	FederationInclude           []string          // FEDERATION_INCLUDE: community keys (match the community or any of its keys)
 	FederationExclude           []string          // FEDERATION_EXCLUDE: community keys
 	FederationMaxNodes          int               // FEDERATION_MAX_NODES, default 200000 in total
 	FederationMaxNodesPerSource int               // FEDERATION_MAX_NODES_PER_SOURCE, default 20000
@@ -154,12 +153,11 @@ func Load() (Config, error) {
 	dur(&c.StaleAfter, "STALE_AFTER", 10*time.Minute)
 	dur(&c.MassOutageWindow, "MASS_OUTAGE_WINDOW", 10*time.Minute)
 	dur(&c.VerifyTTL, "VERIFY_TTL", 24*time.Hour)
-	dur(&c.FederationRefresh, "FEDERATION_REFRESH", 6*time.Hour)
 	dur(&c.FederationInterval, "FEDERATION_INTERVAL", 5*time.Minute)
 	num(&c.FederationMaxNodes, "FEDERATION_MAX_NODES", 200000)
 	num(&c.FederationMaxNodesPerSource, "FEDERATION_MAX_NODES_PER_SOURCE", 20000)
 	flag(&c.Federation, "FEDERATION", false)
-	c.FederationURL = str("FEDERATION_URL", "https://api.freifunk.net/data/ffSummarizedDir.json", &errs)
+	c.FederationURL = str("FEDERATION_URL", "https://federated-map.ffmuc.net/api/federation/export", &errs)
 	c.FederationInclude = list(str("FEDERATION_INCLUDE", "", &errs))
 	c.FederationExclude = list(str("FEDERATION_EXCLUDE", "", &errs))
 	c.FirmwareSources = list(str("FIRMWARE_SOURCES", "", &errs))
@@ -229,8 +227,8 @@ func Load() (Config, error) {
 	case c.DataURL == "" && len(c.Sources) == 0 && !c.Federation:
 		errs = append(errs, "DATA_URL (or SOURCES, or FEDERATION) is required")
 	}
-	if c.Federation && !strings.HasPrefix(c.FederationURL, "https://") {
-		errs = append(errs, "FEDERATION_URL: https URL expected")
+	if c.Federation && !strings.HasPrefix(c.FederationURL, "https://") && !strings.HasPrefix(c.FederationURL, "http://") {
+		errs = append(errs, "FEDERATION_URL: http(s) URL expected")
 	}
 	if c.DataURL != "" {
 		for _, n := range []string{"FIRMWARE_SOURCES", "LEGACY_SOURCE"} {

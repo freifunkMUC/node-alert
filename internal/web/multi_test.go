@@ -55,3 +55,16 @@ func TestSingleModeNoCommunity(t *testing.T) {
 		t.Error("single mode must not show communities")
 	}
 }
+
+func TestCommunitySelectorGroupsSourcesOfOneCommunity(t *testing.T) {
+	e := multiEnv(t, true)
+	e.srv.snaps.(fakeSnaps).s.Sources["ulm-2"] = core.SourceInfo{Name: "Freifunk Ulm (2)", Community: "ulm", Nodes: 1}
+	si := e.srv.snaps.(fakeSnaps).s.Sources["ulm"]
+	si.Community = "ulm"
+	e.srv.snaps.(fakeSnaps).s.Sources["ulm"] = si
+	e.srv.snaps.(fakeSnaps).s.Nodes["cc0000000001"] = core.Node{ID: "cc0000000001", Hostname: "alpha-ulm2", Source: "ulm-2", LastSeen: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
+	body := e.code(t, "GET", "/search?q=alpha&c=ulm", nil, 200).Body.String()
+	if strings.Count(body, `value="ulm"`) != 1 || strings.Contains(body, `value="ulm-2"`) || !strings.Contains(body, "alpha-ulm2") || strings.Contains(body, "alpha-berlin") {
+		t.Errorf("community filter must span its sources: %.1500s", body)
+	}
+}

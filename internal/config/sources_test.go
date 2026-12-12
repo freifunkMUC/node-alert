@@ -46,7 +46,7 @@ func TestSourcesInvalid(t *testing.T) {
 		"exclusive":     {"SOURCES": "a=https://x/a.json", "DATA_URL": "https://x/m.json"},
 		"fedAndData":    {"FEDERATION": "true", "DATA_URL": "https://x/m.json"},
 		"nodeURLnoID":   {"SOURCES": "a=https://x/a.json", "SOURCE_A_NODE_URL": "https://x/"},
-		"fedURLNotTLS":  {"FEDERATION": "true", "FEDERATION_URL": "http://x/dir.json"},
+		"fedURLScheme":  {"FEDERATION": "true", "FEDERATION_URL": "ftp://x/export"},
 		"nothing":       {},
 		"fwNeedsSource": {"DATA_URL": "https://x/m.json", "FIRMWARE_SOURCES": "a"},
 	} {
@@ -70,9 +70,9 @@ func TestFederation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !c.Federation || c.FederationURL != "https://api.freifunk.net/data/ffSummarizedDir.json" ||
+	if !c.Federation || c.FederationURL != "https://federated-map.ffmuc.net/api/federation/export" ||
 		len(c.FederationInclude) != 2 || c.FederationExclude[0] != "bad" || c.FederationInterval.Minutes() != 10 ||
-		c.FederationRefresh.Hours() != 6 || c.FederationMaxNodes != 200000 || c.FederationMaxNodesPerSource != 20000 {
+		c.FederationMaxNodes != 200000 || c.FederationMaxNodesPerSource != 20000 {
 		t.Errorf("%+v", c)
 	}
 }

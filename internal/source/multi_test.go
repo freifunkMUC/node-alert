@@ -1,19 +1,20 @@
 package source
 
 import (
+	"compress/gzip"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/freifunkMUC/node-alert/internal/federation"
 )
 
 var tT = time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
@@ -202,88 +203,6 @@ func TestMultiConditionalGet(t *testing.T) {
 	}
 }
 
-func TestMultiFederationPacingAndStaleLimit(t *testing.T) {
-	now := tT
-	f := &feed{}
-	f.set(tT, ids(2, tT))
-	fs := httptest.NewServer(f)
-	defer fs.Close()
-	dir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = fmt.Fprintf(w, `{"fed":{"name":"Fed Town","nodeMaps":[{"technicalType":"meshviewer","url":%q}]}}`, fs.URL+"/meshviewer.json")
-	}))
-	defer dir.Close()
-	m := NewMulti(MultiConfig{
-		Directory:  &federation.Directory{URL: dir.URL, Client: http.DefaultClient, Refresh: time.Hour, Now: func() time.Time { return now }},
-		SafeClient: http.DefaultClient, StaleAfter: 10 * time.Minute, FederationInterval: 5 * time.Minute,
-		Now: func() time.Time { return now }, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
-	snap, err := m.Fetch(context.Background())
-	if err != nil || snap.Sources["fed"].Name != "Fed Town" || snap.Nodes["aa0000000000"].Community != "Fed Town" {
-		t.Fatalf("%+v %v", snap.Sources, err)
-	}
-	now = tT.Add(time.Minute)
-	if snap, _ = m.Fetch(context.Background()); f.hits.Load() != 1 || snap.Sources["fed"].Held {
-		t.Errorf("paced: hits %d held %v", f.hits.Load(), snap.Sources["fed"].Held)
-	}
-	// 14m old data is still healthy (limit 10m + 5m pace), 16m is not.
-	now = tT.Add(14 * time.Minute)
-	f.set(tT, ids(2, tT))
-	if snap, _ = m.Fetch(context.Background()); f.hits.Load() != 2 || snap.Sources["fed"].Held {
-		t.Errorf("hits %d held %v", f.hits.Load(), snap.Sources["fed"].Held)
-	}
-	now = tT.Add(16 * time.Minute)
-	if snap, _ = m.Fetch(context.Background()); !snap.Sources["fed"].Held {
-		t.Error("stale beyond the paced limit must hold")
-	}
-}
-
-func TestMultiExplicitWinsOverFederation(t *testing.T) {
-	now := tT
-	f := &feed{}
-	f.set(tT, ids(1, tT))
-	fs := httptest.NewServer(f)
-	defer fs.Close()
-	dir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = fmt.Fprintf(w, `{"ffmuc":{"name":"M","nodeMaps":[{"technicalType":"meshviewer","url":%q}]},
-			"other":{"name":"O","nodeMaps":[{"technicalType":"meshviewer","url":%q}]}}`, fs.URL+"/x.json", fs.URL+"/meshviewer.json")
-	}))
-	defer dir.Close()
-	m := NewMulti(MultiConfig{
-		Static:    []Spec{{Key: "ffmuc", URL: fs.URL + "/meshviewer.json"}},
-		Directory: &federation.Directory{URL: dir.URL, Client: http.DefaultClient, Refresh: time.Hour, Now: func() time.Time { return now }},
-		Client:    http.DefaultClient, SafeClient: http.DefaultClient, StaleAfter: time.Hour,
-		Now: func() time.Time { return now }, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
-	snap, err := m.Fetch(context.Background())
-	if err != nil || len(snap.Sources) != 1 || f.hits.Load() != 1 {
-		t.Fatalf("sources %v hits %d err %v", snap.Sources, f.hits.Load(), err)
-	}
-}
-
-func TestMultiNodeLimits(t *testing.T) {
-	now := tT
-	mk := func(base, n int) Spec { f := &feed{}; f.set(tT, idsAt(base, n, tT)); return serveFeed(t, f) }
-	big, s1, s2 := mk(0, 30), mk(40, 5), mk(50, 5)
-	dir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = fmt.Fprintf(w, `{"big":{"name":"B","nodeMaps":[{"technicalType":"nodelist","url":%q}]},
-			"s1":{"name":"S1","nodeMaps":[{"technicalType":"nodelist","url":%q}]},
-			"s2":{"name":"S2","nodeMaps":[{"technicalType":"nodelist","url":%q}]}}`, big.URL+"/b", s1.URL+"/1", s2.URL+"/2")
-	}))
-	defer dir.Close()
-	m := NewMulti(MultiConfig{
-		Directory:  &federation.Directory{URL: dir.URL, Client: http.DefaultClient, Refresh: time.Hour, Now: func() time.Time { return now }},
-		SafeClient: http.DefaultClient, StaleAfter: time.Hour, MaxNodesPerSource: 10, MaxNodesFederation: 7,
-		Now: func() time.Time { return now }, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
-	snap, err := m.Fetch(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !snap.Sources["big"].Held || snap.Sources["s1"].Held || !snap.Sources["s2"].Held || len(snap.Nodes) != 5 {
-		t.Errorf("limits: %+v nodes %d", snap.Sources, len(snap.Nodes))
-	}
-}
-
 func TestNoSources(t *testing.T) {
 	now := tT
 	if _, err := newMulti(&now).Fetch(context.Background()); err == nil {
@@ -306,44 +225,6 @@ func (l *logBuf) String() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.b.String()
-}
-
-func TestMultiIDSpaceGuardAndURLChangeCarryOver(t *testing.T) {
-	now := tT
-	a, b := &feed{list: true}, &feed{}
-	a.set(tT, idsAt(0, 20, tT))
-	b.set(tT, idsAt(100, 20, tT)) // other id space (e.g. nodelist to meshviewer ids)
-	sa, sb := httptest.NewServer(a), httptest.NewServer(b)
-	defer sa.Close()
-	defer sb.Close()
-	url := sa.URL + "/a"
-	dir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = fmt.Fprintf(w, `{"fed":{"name":"F","nodeMaps":[{"technicalType":"nodelist","url":%q}]}}`, url)
-	}))
-	defer dir.Close()
-	logs := &logBuf{}
-	d := &federation.Directory{URL: dir.URL, Client: http.DefaultClient, Refresh: time.Minute, Now: func() time.Time { return now }}
-	m := NewMulti(MultiConfig{Directory: d, SafeClient: http.DefaultClient, StaleAfter: time.Hour,
-		Now: func() time.Time { return now }, Log: slog.New(slog.NewTextHandler(logs, nil))})
-	if snap, _ := m.Fetch(context.Background()); snap.Sources["fed"].Held || len(snap.Nodes) != 20 {
-		t.Fatalf("%+v", snap.Sources)
-	}
-	url = sb.URL + "/b" // the directory moves the key to another URL
-	now = now.Add(2 * time.Minute)
-	b.set(now, idsAt(100, 20, now))
-	for i := range maxDropRejects {
-		snap, _ := m.Fetch(context.Background())
-		if !snap.Sources["fed"].Held || snap.Sources["fed"].Reason != "rejected" {
-			t.Fatalf("round %d: ids of another space must stay held: %+v", i, snap.Sources["fed"])
-		}
-	}
-	if snap, _ := m.Fetch(context.Background()); snap.Sources["fed"].Held {
-		t.Error("accepted after repeated rejection")
-	}
-	out := logs.String()
-	if !strings.Contains(out, "source held") || !strings.Contains(out, "reason=rejected") || strings.Contains(out, "http://") {
-		t.Errorf("transition log: %s", out)
-	}
 }
 
 func TestMultiHeldReasonsLoggedOnce(t *testing.T) {
@@ -406,50 +287,276 @@ func TestMultiStickyWinnerAndClamp(t *testing.T) {
 	}
 }
 
-func TestMultiFederationConcurrencyAndBodyLimit(t *testing.T) {
-	now := tT
-	var cur, hi atomic.Int32
-	h := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		n := cur.Add(1)
-		for {
-			o := hi.Load()
-			if n <= o || hi.CompareAndSwap(o, n) {
-				break
-			}
-		}
-		time.Sleep(30 * time.Millisecond)
-		cur.Add(-1)
-		_, _ = fmt.Fprintf(w, `{"timestamp":%q,"nodes":[]}`, tT.Format(time.RFC3339))
-	})
-	srv := httptest.NewServer(h)
-	defer srv.Close()
-	var body strings.Builder
-	body.WriteString("{")
-	for i := range 12 {
-		if i > 0 {
-			body.WriteString(",")
-		}
-		fmt.Fprintf(&body, `"c%d":{"name":"C","nodeMaps":[{"technicalType":"nodelist","url":"%s/%d"}]}`, i, srv.URL, i)
+// exportServer serves a federation export document.
+type exportServer struct {
+	mu     sync.Mutex
+	body   string
+	status int
+	etag   string
+	hits   atomic.Int32
+}
+
+func (e *exportServer) set(body string, status int) {
+	e.mu.Lock()
+	e.body, e.status = body, status
+	e.mu.Unlock()
+}
+
+func (e *exportServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	e.hits.Add(1)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.status != 0 {
+		w.WriteHeader(e.status)
+		return
 	}
-	body.WriteString("}")
-	dir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, body.String()) }))
-	defer dir.Close()
-	m := NewMulti(MultiConfig{
-		Directory:  &federation.Directory{URL: dir.URL, Client: http.DefaultClient, Refresh: time.Hour, Now: func() time.Time { return now }},
-		SafeClient: http.DefaultClient, StaleAfter: time.Hour, Now: func() time.Time { return now }, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
-	if _, err := m.Fetch(context.Background()); err != nil {
+	if e.etag != "" {
+		if r.Header.Get("If-None-Match") == e.etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", e.etag)
+	}
+	_, _ = io.WriteString(w, e.body)
+}
+
+type xsrc struct {
+	id, community, name string
+	keys                []string
+	fail                string               // error class: the source is exported with ok=false
+	dataTS, lastSuccess *time.Time           // data_timestamp / last_success
+	nodes               map[string]time.Time // id -> lastseen
+}
+
+func tp(t time.Time) *time.Time { return &t }
+
+func exportJSON(version int, srcs ...xsrc) string {
+	var sb, nb strings.Builder
+	ts := func(t *time.Time) string {
+		if t == nil {
+			return "null"
+		}
+		return fmt.Sprintf("%q", t.Format(time.RFC3339))
+	}
+	for i, s := range srcs {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		if s.community == "" {
+			s.community = s.id
+		}
+		keys, _ := json.Marshal(append([]string{s.community}, s.keys...))
+		fmt.Fprintf(&sb, `{"id":%q,"community":%q,"keys":%s,"name":%q,"data_type":"meshviewer","ok":%v,"last_success":%s,"data_timestamp":%s,"error":%q}`,
+			s.id, s.community, keys, s.name, s.fail == "", ts(s.lastSuccess), ts(s.dataTS), s.fail)
+		if s.fail != "" {
+			continue
+		}
+		for id, seen := range s.nodes {
+			if nb.Len() > 0 {
+				nb.WriteString(",")
+			}
+			fmt.Fprintf(&nb, `{"node_id":%q,"hostname":"n-%s","domain":"d","lastseen":%q,"source":%q}`, id, id, seen.Format(time.RFC3339), s.id)
+		}
+	}
+	return fmt.Sprintf(`{"version":%d,"generated_at":"2026-12-12T12:00:00Z","sources":[%s],"nodes":[%s]}`, version, sb.String(), nb.String())
+}
+
+func newFed(t *testing.T, now *time.Time, e *exportServer, mut func(*MultiConfig)) *Multi {
+	t.Helper()
+	srv := httptest.NewServer(e)
+	t.Cleanup(srv.Close)
+	cfg := MultiConfig{
+		Export: &ExportConfig{URL: srv.URL + "/api/federation/export"}, StaleAfter: 10 * time.Minute, FederationInterval: 5 * time.Minute,
+		Now: func() time.Time { return *now }, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	if mut != nil {
+		mut(&cfg)
+	}
+	return NewMulti(cfg)
+}
+
+func TestExportSplitsSourcesAndNormalisesClocks(t *testing.T) {
+	now := tT
+	e := &exportServer{}
+	e.set(exportJSON(1,
+		// data_timestamp 4m behind the merge time: lastseen T-9m means 5m offline.
+		xsrc{id: "ffa", name: "Freifunk A", dataTS: tp(tT.Add(-4 * time.Minute)), nodes: map[string]time.Time{"aa0000000001": tT.Add(-9 * time.Minute)}},
+		// no data_timestamp: last_success is the fallback clock
+		xsrc{id: "ffb", name: "Freifunk B", lastSuccess: tp(tT.Add(-time.Minute)), nodes: map[string]time.Time{"bb0000000001": tT.Add(-time.Minute)}},
+		xsrc{id: "ffc", name: "Freifunk C", fail: "timeout", dataTS: tp(tT.Add(-time.Minute))},
+		xsrc{id: "ffd", name: "Freifunk D", dataTS: tp(tT.Add(-time.Hour)), nodes: map[string]time.Time{"dd0000000001": tT.Add(-time.Hour)}},
+	), 0)
+	m := newFed(t, &now, e, nil)
+	snap, err := m.Fetch(context.Background())
+	if err != nil {
 		t.Fatal(err)
 	}
-	if hi.Load() > maxFederationConcurrent || hi.Load() < 2 {
-		t.Errorf("concurrent federation fetches = %d, want 2..%d", hi.Load(), maxFederationConcurrent)
+	if n := snap.Nodes["aa0000000001"]; n.Source != "ffa" || n.Community != "Freifunk A" || !n.LastSeen.Equal(tT.Add(-5*time.Minute)) {
+		t.Errorf("node a: %+v", n)
 	}
-	for k, st := range m.states {
-		if st.f.limit != maxBodyFederation {
-			t.Errorf("%s: body limit %d", k, st.f.limit)
+	if snap.Nodes["bb0000000001"].Source != "ffb" || snap.Sources["ffb"].Held {
+		t.Errorf("last_success fallback: %+v", snap.Sources["ffb"])
+	}
+	if c := snap.Sources["ffc"]; !c.Held || c.Reason != "fetch_failed" {
+		t.Errorf("failed source: %+v", c)
+	}
+	if d := snap.Sources["ffd"]; !d.Held || d.Reason != "stale" {
+		t.Errorf("stale source: %+v", d)
+	}
+	if snap.Sources["ffa"].Held {
+		t.Error("healthy source held")
+	}
+	// A source failing later keeps its last good data, held with the export's error class.
+	now = tT.Add(6 * time.Minute)
+	e.set(exportJSON(1, xsrc{id: "ffa", name: "Freifunk A", fail: "status_503", dataTS: tp(tT.Add(-4 * time.Minute))}), 0)
+	snap, _ = m.Fetch(context.Background())
+	if a := snap.Sources["ffa"]; !a.Held || a.Reason != "fetch_failed" || a.Nodes != 1 {
+		t.Errorf("failed later: %+v", a)
+	}
+}
+
+func TestExportOutageHoldsFederationNotExplicit(t *testing.T) {
+	now := tT
+	e := &exportServer{}
+	e.set(exportJSON(1, xsrc{id: "ffa", name: "A", dataTS: tp(tT), nodes: ids(2, tT)}), 0)
+	x := &feed{}
+	x.set(tT, idsAt(50, 2, tT))
+	sx := serveFeed(t, x)
+	sx.Key = "muc"
+	m := newFed(t, &now, e, func(c *MultiConfig) { c.Static = []Spec{sx} })
+	snap, _ := m.Fetch(context.Background())
+	if snap.Sources["ffa"].Held || snap.Sources["muc"].Held || len(snap.Nodes) != 4 {
+		t.Fatalf("%+v", snap.Sources)
+	}
+	// export down (and then a version mismatch): federation held, explicit source untouched
+	for i, body := range []struct {
+		b string
+		s int
+	}{{"", 500}, {exportJSON(2, xsrc{id: "ffa", name: "A", dataTS: tp(tT), nodes: ids(2, tT)}), 0}, {"{not json", 0}} {
+		now = now.Add(6 * time.Minute)
+		x.set(now, idsAt(50, 2, now))
+		e.set(body.b, body.s)
+		snap, _ = m.Fetch(context.Background())
+		if a := snap.Sources["ffa"]; !a.Held || a.Reason != "export_failed" {
+			t.Fatalf("case %d: %+v", i, a)
+		}
+		if snap.Sources["muc"].Held || len(snap.Nodes) != 4 {
+			t.Fatalf("case %d: explicit source affected: %+v", i, snap.Sources["muc"])
 		}
 	}
-	if New("https://x", nil).limit != maxBody {
-		t.Error("explicit sources keep the 64 MiB limit")
+	// recovery
+	now = now.Add(6 * time.Minute)
+	x.set(now, idsAt(50, 2, now))
+	e.set(exportJSON(1, xsrc{id: "ffa", name: "A", dataTS: tp(now), nodes: ids(2, now)}), 0)
+	if snap, _ = m.Fetch(context.Background()); snap.Sources["ffa"].Held {
+		t.Errorf("must recover: %+v", snap.Sources["ffa"])
+	}
+}
+
+func TestExportIncludeExcludeAndExplicitWins(t *testing.T) {
+	now := tT
+	e := &exportServer{}
+	mk := func(id, community string, keys ...string) xsrc {
+		return xsrc{id: id, community: community, keys: keys, name: id, dataTS: tp(tT), nodes: idsAt(len(id)*10, 1, tT)}
+	}
+	e.set(exportJSON(1, mk("ffa", "ffa"), mk("ffb", "ffb", "ffb-sub", "ffb2"), mk("ffc", "ffc"), mk("ffmuc", "ffmuc", "ffmuc-ost"), mk("ffm-1234abcd", "ffm", "ffmuc")), 0)
+	cases := map[string]struct {
+		inc, exc []string
+		want     []string
+	}{
+		"all (explicit ffmuc skips ffmuc and ffm via keys)": {nil, nil, []string{"ffa", "ffb", "ffc"}},
+		"include by key": {[]string{"ffb-sub", "ffc", "ffmuc-ost"}, nil, []string{"ffb", "ffc"}},
+		"exclude by key": {nil, []string{"ffb2", "ffa"}, []string{"ffc"}},
+	}
+	xf := &feed{}
+	xf.set(tT, idsAt(90, 1, tT))
+	xs := serveFeed(t, xf)
+	xs.Key = "ffmuc"
+	for name, c := range cases {
+		m := newFed(t, &now, e, func(mc *MultiConfig) {
+			mc.Static = []Spec{xs}
+			mc.Export.Include, mc.Export.Exclude = c.inc, c.exc
+		})
+		snap, _ := m.Fetch(context.Background())
+		var got []string
+		for k := range snap.Sources {
+			if k != "ffmuc" {
+				got = append(got, k)
+			}
+		}
+		sort.Strings(got)
+		if strings.Join(got, ",") != strings.Join(c.want, ",") {
+			t.Errorf("%s: sources %v, want %v", name, got, c.want)
+		}
+	}
+}
+
+func TestExportPacingConditionalAndStaleLimit(t *testing.T) {
+	now := tT
+	e := &exportServer{etag: `"e1"`}
+	e.set(exportJSON(1, xsrc{id: "ffa", name: "A", dataTS: tp(tT), nodes: ids(2, tT)}), 0)
+	m := newFed(t, &now, e, nil)
+	_, _ = m.Fetch(context.Background())
+	now = tT.Add(time.Minute)
+	if snap, _ := m.Fetch(context.Background()); e.hits.Load() != 1 || snap.Sources["ffa"].Held {
+		t.Errorf("paced: hits %d", e.hits.Load())
+	}
+	// 14m old data is healthy (STALE_AFTER 10m + interval 5m); the 304 keeps it.
+	now = tT.Add(14 * time.Minute)
+	if snap, _ := m.Fetch(context.Background()); e.hits.Load() != 2 || snap.Sources["ffa"].Held {
+		t.Errorf("304: hits %d held %v", e.hits.Load(), snap.Sources["ffa"].Held)
+	}
+	now = tT.Add(16 * time.Minute)
+	if snap, _ := m.Fetch(context.Background()); !snap.Sources["ffa"].Held || snap.Sources["ffa"].Reason != "stale" {
+		t.Errorf("beyond the limit: %+v", snap.Sources["ffa"])
+	}
+}
+
+func TestExportGuardsAndCaps(t *testing.T) {
+	now := tT
+	e := &exportServer{}
+	e.set(exportJSON(1,
+		xsrc{id: "ffa", name: "A", dataTS: tp(tT), nodes: idsAt(0, 20, tT)},
+		xsrc{id: "ffbig", name: "Big", dataTS: tp(tT), nodes: idsAt(100, 30, tT)},
+		xsrc{id: "ffz", name: "Z", dataTS: tp(tT), nodes: idsAt(200, 20, tT)}), 0)
+	m := newFed(t, &now, e, func(c *MultiConfig) { c.MaxNodesPerSource, c.MaxNodesFederation = 25, 30; c.FederationInterval = 0 })
+	snap, _ := m.Fetch(context.Background())
+	if snap.Sources["ffbig"].Reason != "cap" || snap.Sources["ffa"].Held || snap.Sources["ffz"].Reason != "cap" || len(snap.Nodes) != 20 {
+		t.Errorf("caps: %+v nodes %d", snap.Sources, len(snap.Nodes))
+	}
+	// id-space change of one source (e.g. nodelist to meshviewer ids) is rejected, then accepted after 30 fetches
+	e.set(exportJSON(1, xsrc{id: "ffa", name: "A", dataTS: tp(tT), nodes: idsAt(150, 20, tT)}), 0)
+	for i := range maxDropRejects {
+		snap, _ = m.Fetch(context.Background())
+		if a := snap.Sources["ffa"]; !a.Held || a.Reason != "rejected" || a.Nodes != 20 {
+			t.Fatalf("round %d: %+v", i, a)
+		}
+	}
+	if snap, _ = m.Fetch(context.Background()); snap.Sources["ffa"].Held {
+		t.Error("accepted after repeated rejection")
+	}
+	// a source vanishing from the export is dropped
+	e.set(exportJSON(1), 0)
+	if snap, _ = m.Fetch(context.Background()); len(snap.Sources) != 0 {
+		t.Errorf("vanished sources: %+v", snap.Sources)
+	}
+}
+
+func TestExportGzip(t *testing.T) {
+	now := tT
+	body := exportJSON(1, xsrc{id: "ffa", name: "A", dataTS: tp(tT), nodes: ids(2, tT)})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			t.Error("gzip not requested")
+		}
+		w.Header().Set("Content-Encoding", "gzip")
+		zw := gzip.NewWriter(w)
+		_, _ = io.WriteString(zw, body)
+		_ = zw.Close()
+	}))
+	defer srv.Close()
+	m := NewMulti(MultiConfig{Export: &ExportConfig{URL: srv.URL}, Client: &http.Client{}, StaleAfter: time.Hour, Now: func() time.Time { return now }, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if snap, err := m.Fetch(context.Background()); err != nil || len(snap.Nodes) != 2 {
+		t.Fatalf("%v %+v", err, snap.Sources)
 	}
 }
