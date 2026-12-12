@@ -75,6 +75,16 @@ func TestDiscordBodyTruncates(t *testing.T) {
 	}
 }
 
+func TestDiscordBodyKeepsLink(t *testing.T) {
+	link := "https://x.example/confirm/tok"
+	b, _ := discordBody(core.Message{Subject: "s", Text: strings.Repeat("x", 5000) + "\n" + link, ActionURL: link})
+	var got struct{ Content string }
+	_ = json.Unmarshal(b, &got)
+	if n := utf8.RuneCountInString(got.Content); n > discordMaxRunes || !strings.HasSuffix(got.Content, "\n\n"+link) {
+		t.Errorf("runes %d, tail %q", n, got.Content[len(got.Content)-40:])
+	}
+}
+
 func TestNtfyBodyTruncates(t *testing.T) {
 	b := ntfyBody(core.Message{Text: strings.Repeat("ü", 3000)})
 	if len(b) > ntfyMaxBody || !utf8.Valid(b) {

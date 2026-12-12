@@ -46,6 +46,11 @@ func truncateRunes(s string, n int) string {
 // suppressed (flag 4); hostnames are already cleaned of URL-like text by core.
 func discordBody(m core.Message) ([]byte, error) {
 	content := m.Subject + "\n\n" + m.Text
+	if utf8.RuneCountInString(content) > discordMaxRunes && m.ActionURL != "" {
+		// keep the action link, which sits at the end of the text
+		tail := "\n\n" + m.ActionURL
+		content = truncateRunes(content, discordMaxRunes-utf8.RuneCountInString(tail)) + tail
+	}
 	return json.Marshal(map[string]any{
 		"content":          truncateRunes(content, discordMaxRunes),
 		"allowed_mentions": map[string]any{"parse": []string{}},
