@@ -41,10 +41,11 @@ const (
 	pendingWindow = 24 * time.Hour
 	testInterval  = time.Minute
 	// recoverInterval is the minimum gap between recovery messages to one address.
-	recoverInterval = time.Hour
-	searchLimit     = 30
-	searchWindow    = time.Minute
-	maxLimitKeys    = 10000
+	recoverInterval    = time.Hour
+	recoverMaxInFlight = 16
+	searchLimit        = 30
+	searchWindow       = time.Minute
+	maxLimitKeys       = 10000
 )
 
 // Config holds the settings of the web UI.
@@ -85,6 +86,8 @@ type server struct {
 	recoverKey []byte
 	// bg tracks detached recovery sends so tests can wait for them.
 	bg sync.WaitGroup
+	// recoverSlots caps concurrent recovery sends; requests beyond it are dropped.
+	recoverSlots chan struct{}
 }
 
 // New returns the HTTP handler of the web UI.
@@ -100,7 +103,8 @@ func newServer(cfg Config, st core.Store, senders map[core.Channel]core.Sender, 
 		pages: map[string]*template.Template{}, now: time.Now, ips: newLimiter(ipLimit, ipWindow), searchs: newLimiter(searchLimit, searchWindow),
 		recoverIPs: newLimiter(ipLimit, ipWindow),
 		authFails:  newLimiter(authFailLimit, authFailWindow), scrapes: newLimiter(scrapeLimit, scrapeWindow),
-		tested: map[int64]time.Time{}, recovered: newLimiter(1, recoverInterval), recoverKey: make([]byte, 32)}
+		tested: map[int64]time.Time{}, recovered: newLimiter(1, recoverInterval), recoverKey: make([]byte, 32),
+		recoverSlots: make(chan struct{}, recoverMaxInFlight)}
 	if _, err := rand.Read(s.recoverKey); err != nil {
 		panic(err)
 	}
@@ -1113,11 +1117,16 @@ func (s *server) recoverPost(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	s.bg.Add(1)
-	go func() {
-		defer s.bg.Done()
-		s.recoverSend(ch, sender, addr)
-	}()
+	select {
+	case s.recoverSlots <- struct{}{}:
+		s.bg.Add(1)
+		go func() {
+			defer func() { <-s.recoverSlots; s.bg.Done() }()
+			s.recoverSend(ch, sender, addr)
+		}()
+	default:
+		s.log.Warn("recover dropped", "reason", "busy")
+	}
 	s.msg(w, r, 200, "Verwalten-Link", "Falls für diese Adresse Benachrichtigungen bestehen, haben wir dir den Verwalten-Link geschickt.")
 }
 
