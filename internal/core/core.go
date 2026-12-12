@@ -18,6 +18,7 @@ const (
 	ChannelTelegram Channel = "telegram"
 	ChannelMatrix   Channel = "matrix"
 	ChannelWebhook  Channel = "webhook"
+	ChannelNtfy     Channel = "ntfy"
 )
 
 // ErrNotFound is returned by Store lookups that find nothing (or only expired rows).
@@ -32,7 +33,7 @@ var ErrInvalidAddress = errors.New("invalid address")
 // Recipient is where a channel delivers messages.
 type Recipient struct {
 	Channel Channel
-	Address string // email address, Telegram chat id, Matrix user id, webhook URL
+	Address string // email address, Telegram chat id, Matrix user id, webhook or ntfy topic URL
 	RoomID  string // Matrix: direct-message room with the user
 	Secret  string // webhook: HMAC-SHA256 key for the signature header
 }

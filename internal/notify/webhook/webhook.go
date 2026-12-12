@@ -18,6 +18,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -33,6 +34,8 @@ const (
 	defaultTimeout = 10 * time.Second
 )
 
+var ntfyTopicRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
 // Config configures the webhook sender.
 type Config struct {
 	AllowHTTP    bool          // accept http:// URLs
@@ -41,9 +44,10 @@ type Config struct {
 	AllowPrivate bool          // disable the SSRF guard and port check; tests only
 }
 
-// Sender implements core.Sender for webhooks.
+// Sender implements core.Sender for webhooks and, via NewNtfy, for ntfy topics.
 type Sender struct {
 	cfg    Config
+	ntfy   bool
 	client *http.Client
 	log    *slog.Logger
 	now    func() time.Time
@@ -51,8 +55,17 @@ type Sender struct {
 
 var _ core.Sender = (*Sender)(nil)
 
-// New creates a Sender whose connections are restricted to public addresses.
+// New creates a webhook Sender whose connections are restricted to public addresses.
 func New(cfg Config, log *slog.Logger) *Sender {
+	return newSender(cfg, log, false)
+}
+
+// NewNtfy creates a Sender for ntfy topic URLs with the same network guard.
+func NewNtfy(cfg Config, log *slog.Logger) *Sender {
+	return newSender(cfg, log, true)
+}
+
+func newSender(cfg Config, log *slog.Logger, ntfy bool) *Sender {
 	if log == nil {
 		log = slog.Default()
 	}
@@ -81,9 +94,10 @@ func New(cfg Config, log *slog.Logger) *Sender {
 		DisableKeepAlives:     true,
 	}
 	return &Sender{
-		cfg: cfg,
-		log: log,
-		now: time.Now,
+		cfg:  cfg,
+		ntfy: ntfy,
+		log:  log,
+		now:  time.Now,
 		client: &http.Client{
 			Transport:     tr,
 			Timeout:       cfg.Timeout,
@@ -92,7 +106,12 @@ func New(cfg Config, log *slog.Logger) *Sender {
 	}
 }
 
-func (s *Sender) Channel() core.Channel { return core.ChannelWebhook }
+func (s *Sender) Channel() core.Channel {
+	if s.ntfy {
+		return core.ChannelNtfy
+	}
+	return core.ChannelWebhook
+}
 
 // guard runs after DNS resolution on the address actually dialled, so it also
 // defeats DNS rebinding.
@@ -164,44 +183,56 @@ func isPublic(ip netip.Addr) bool {
 
 func invalid(msg string) error { return fmt.Errorf("%w: %s", core.ErrInvalidAddress, msg) }
 
-// ValidateAddress parses and checks a webhook URL and returns its normalised form.
+// ValidateAddress parses and checks a webhook or ntfy topic URL and returns its normalised form.
 func (s *Sender) ValidateAddress(ctx context.Context, raw string) (string, error) {
+	what := "Webhook-URL"
+	if s.ntfy {
+		what = "Topic-URL"
+	}
 	raw = strings.TrimSpace(raw)
 	if raw == "" || len(raw) > maxURLLen {
-		return "", invalid("Webhook-URL fehlt oder ist zu lang")
+		return "", invalid(what + " fehlt oder ist zu lang")
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "", invalid("Webhook-URL ist ungültig")
+		return "", invalid(what + " ist ungültig")
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "https":
 	case "http":
 		if !s.cfg.AllowHTTP {
-			return "", invalid("Webhook-URL muss mit https:// beginnen")
+			return "", invalid(what + " muss mit https:// beginnen")
 		}
 	default:
-		return "", invalid("Webhook-URL muss mit https:// beginnen")
+		return "", invalid(what + " muss mit https:// beginnen")
 	}
 	u.Scheme = strings.ToLower(u.Scheme)
 	if u.User != nil {
-		return "", invalid("Webhook-URL darf keine Zugangsdaten enthalten")
+		return "", invalid(what + " darf keine Zugangsdaten enthalten")
 	}
 	if u.Fragment != "" || strings.Contains(raw, "#") {
-		return "", invalid("Webhook-URL darf kein # enthalten")
+		return "", invalid(what + " darf kein # enthalten")
 	}
 	host := strings.ToLower(u.Hostname())
 	if host == "" || u.Opaque != "" {
-		return "", invalid("Webhook-URL braucht einen Hostnamen")
+		return "", invalid(what + " braucht einen Hostnamen")
+	}
+	if s.ntfy {
+		if u.RawQuery != "" || u.ForceQuery || strings.Contains(raw, "?") {
+			return "", invalid(what + " darf keine Parameter (?) enthalten")
+		}
+		if !ntfyTopicRe.MatchString(strings.TrimPrefix(u.EscapedPath(), "/")) || !strings.HasPrefix(u.EscapedPath(), "/") {
+			return "", invalid(what + " muss auf genau einen Topic-Namen enden (A-Z, a-z, 0-9, _ und -, höchstens 64 Zeichen)")
+		}
 	}
 	if p := u.Port(); p != "" {
 		if n, err := strconv.Atoi(p); err != nil || n < 1 || n > 65535 {
-			return "", invalid("Port der Webhook-URL ist ungültig")
+			return "", invalid("Port der " + what + " ist ungültig")
 		}
 	}
 	if !s.cfg.AllowPrivate {
 		if !s.portAllowed(u.Scheme, u.Port()) {
-			return "", invalid("Webhook-URL: dieser Port ist nicht erlaubt (erlaubt: 443)")
+			return "", invalid(what + ": dieser Port ist nicht erlaubt (erlaubt: 443)")
 		}
 		if err := checkHost(ctx, host); err != nil {
 			return "", err
@@ -262,9 +293,40 @@ type payload struct {
 	Timestamp string      `json:"timestamp"`
 }
 
-// Send POSTs the signed JSON message to the recipient's URL.
+// Send POSTs the message to the recipient's URL: ntfy plain text, Discord's
+// format for Discord webhook URLs, otherwise the signed JSON.
 func (s *Sender) Send(ctx context.Context, r core.Recipient, m core.Message) error {
 	now := s.now().UTC()
+	var body []byte
+	hdr := map[string]string{"User-Agent": "node-alert"}
+	switch {
+	case s.ntfy:
+		body = ntfyBody(m)
+		ntfyHeaders(hdr, m)
+	case isDiscordURL(r.Address):
+		var err error
+		if body, err = discordBody(m); err != nil {
+			return fmt.Errorf("webhook: encode: %w", err)
+		}
+		hdr["Content-Type"] = "application/json"
+	default:
+		var err error
+		if body, err = s.jsonBody(m, now); err != nil {
+			return fmt.Errorf("webhook: encode: %w", err)
+		}
+		ts := strconv.FormatInt(now.Unix(), 10)
+		mac := hmac.New(sha256.New, []byte(r.Secret))
+		mac.Write([]byte(ts + "."))
+		mac.Write(body)
+		hdr["Content-Type"] = "application/json"
+		hdr["X-Node-Alert-Event"] = string(m.Kind)
+		hdr["X-Node-Alert-Timestamp"] = ts
+		hdr["X-Node-Alert-Signature"] = "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	}
+	return s.post(ctx, r.Address, body, hdr)
+}
+
+func (s *Sender) jsonBody(m core.Message, now time.Time) ([]byte, error) {
 	p := payload{
 		Event: string(m.Kind), Subject: m.Subject, Text: m.Text,
 		ActionURL: m.ActionURL, Timestamp: now.Format(time.RFC3339),
@@ -279,25 +341,17 @@ func (s *Sender) Send(ctx context.Context, r core.Recipient, m core.Message) err
 		v := m.Since.UTC().Format(time.RFC3339)
 		p.Since = &v
 	}
-	body, err := json.Marshal(p)
-	if err != nil {
-		return fmt.Errorf("webhook: encode: %w", err)
-	}
-	ts := strconv.FormatInt(now.Unix(), 10)
-	mac := hmac.New(sha256.New, []byte(r.Secret))
-	mac.Write([]byte(ts + "."))
-	mac.Write(body)
+	return json.Marshal(p)
+}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.Address, bytes.NewReader(body))
+func (s *Sender) post(ctx context.Context, addr string, body []byte, hdr map[string]string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, addr, bytes.NewReader(body))
 	if err != nil {
 		return errors.New("webhook: invalid request")
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "node-alert")
-	req.Header.Set("X-Node-Alert-Event", string(m.Kind))
-	req.Header.Set("X-Node-Alert-Timestamp", ts)
-	req.Header.Set("X-Node-Alert-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
-
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
 	resp, err := s.client.Do(req)
 	if err != nil {
 		// Transport errors carry URLs and IPs; report a coarse class only.

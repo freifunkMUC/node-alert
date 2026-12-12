@@ -435,12 +435,12 @@ func sortNodes(ns []core.Node) {
 type channelOpt struct{ Key, Label string }
 
 var channelLabels = map[core.Channel]string{
-	core.ChannelEmail: "E-Mail", core.ChannelTelegram: "Telegram", core.ChannelMatrix: "Matrix", core.ChannelWebhook: "Webhook",
+	core.ChannelEmail: "E-Mail", core.ChannelTelegram: "Telegram", core.ChannelMatrix: "Matrix", core.ChannelWebhook: "Webhook", core.ChannelNtfy: "ntfy",
 }
 
 func (s *server) channels() []channelOpt {
 	var out []channelOpt
-	for _, ch := range []core.Channel{core.ChannelEmail, core.ChannelTelegram, core.ChannelMatrix, core.ChannelWebhook} {
+	for _, ch := range []core.Channel{core.ChannelEmail, core.ChannelTelegram, core.ChannelMatrix, core.ChannelWebhook, core.ChannelNtfy} {
 		if _, ok := s.senders[ch]; ok {
 			out = append(out, channelOpt{string(ch), channelLabels[ch]})
 		}
@@ -722,10 +722,10 @@ func maskAddress(r core.Recipient) string {
 			return "…"
 		}
 		return string([]rune(local)[:1]) + "…@" + domain
-	case core.ChannelWebhook:
+	case core.ChannelWebhook, core.ChannelNtfy:
 		u, err := url.Parse(r.Address)
 		if err != nil || u.Host == "" {
-			return "Webhook"
+			return channelLabels[r.Channel]
 		}
 		return u.Scheme + "://" + u.Host
 	case core.ChannelTelegram:

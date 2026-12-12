@@ -56,6 +56,7 @@ type Config struct {
 
 	Webhooks         bool // WEBHOOKS, default true
 	WebhookAllowHTTP bool // WEBHOOK_ALLOW_HTTP, default false
+	Ntfy             bool // NTFY, default true
 
 	// Firmware update notices are disabled unless FirmwareManifestURL is set.
 	FirmwareManifestURL   string        // FIRMWARE_MANIFEST_URL, https template with {branch}
@@ -133,6 +134,7 @@ func Load() (Config, error) {
 	flag(&c.TrustProxy, "TRUST_PROXY", false)
 	flag(&c.Webhooks, "WEBHOOKS", true)
 	flag(&c.WebhookAllowHTTP, "WEBHOOK_ALLOW_HTTP", false)
+	flag(&c.Ntfy, "NTFY", true)
 
 	c.FirmwareManifestURL = str("FIRMWARE_MANIFEST_URL", "", &errs)
 	c.FirmwareHelpURL = str("FIRMWARE_HELP_URL", "", &errs)

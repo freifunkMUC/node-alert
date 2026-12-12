@@ -1,6 +1,6 @@
 # node-alert
 
-Opt-in offline notifications for Freifunk node operators. Operators pick their nodes on a small web page and choose a channel: email, Telegram, Matrix or a webhook. The channel is verified before anything is sent. node-alert reads the `meshviewer.json` that [yanic](https://github.com/FreifunkBremen/yanic) writes and never contacts the nodes themselves.
+Opt-in offline notifications for Freifunk node operators. Operators pick their nodes on a small web page and choose a channel: email, Telegram, Matrix, a webhook or an ntfy topic. The channel is verified before anything is sent. node-alert reads the `meshviewer.json` that [yanic](https://github.com/FreifunkBremen/yanic) writes and never contacts the nodes themselves.
 
 ## How it works
 
@@ -41,6 +41,7 @@ Everything is read from environment variables. `<NAME>_FILE` reads the value fro
 | `TELEGRAM_TOKEN` | – | Telegram channel (bot token from @BotFather) |
 | `MATRIX_HOMESERVER`, `MATRIX_TOKEN` | – | Matrix channel (access token of a bot account) |
 | `WEBHOOKS`, `WEBHOOK_ALLOW_HTTP` | `true`, `false` | webhook channel; HTTPS only by default |
+| `NTFY` | `true` | ntfy channel; shares the webhook network guard and `WEBHOOK_ALLOW_HTTP` |
 
 Run a single instance; the state lives in one SQLite file. See [`compose.example.yaml`](compose.example.yaml) for a deployment behind a TLS reverse proxy.
 
@@ -55,6 +56,14 @@ node-alert sends a `POST` with a JSON body:
 ```
 
 `event` is `verify`, `offline`, `online`, `update` or `test`. `update` carries `"update": {"current": "…", "available": "…", "branch": "…"}`. Each request carries `X-Node-Alert-Timestamp` (unix seconds) and `X-Node-Alert-Signature: sha256=<hex>`, an HMAC-SHA256 over `timestamp + "." + body` with the secret shown on the manage page. Only publicly routable addresses are allowed: private, loopback and similar ranges are blocked at connect time, and redirects are not followed.
+
+Discord webhook URLs (`https://discord.com/api/webhooks/<id>/<token>`, also `discordapp.com`, `ptb.` and `canary.`) work directly: for these hosts node-alert sends Discord's format (`content` with subject and text, mentions disabled) instead of the signed JSON.
+
+## ntfy
+
+The address is a topic URL such as `https://ntfy.sh/<topic>` or one on a self-hosted server: HTTPS, exactly one path segment of `A-Z a-z 0-9 _ -` (up to 64 characters), no query. node-alert POSTs the text as plain body with `Title`, `Click` (manage or confirm page) and `Tags` headers. There is no token support: the topic name is the secret, so pick a long random one. The same network guard as for webhooks applies.
+
+WebPush is not planned for now; it needs JavaScript and a service worker, which the strict CSP excludes.
 
 ## Prometheus
 
@@ -82,7 +91,7 @@ With `METRICS_LISTEN` set, a second listener serves Prometheus metrics (`node_al
 
 ## Privacy and security
 
-Stored data: the channel address (email address, Telegram chat ID, Matrix ID or webhook URL), the chosen node IDs, the firmware-notice opt-in with the last announced version per node, and timestamps. Unsubscribing deletes all of it (SQLite `secure_delete`). Logs contain no addresses or tokens.
+Stored data: the channel address (email address, Telegram chat ID, Matrix ID, webhook or ntfy topic URL), the chosen node IDs, the firmware-notice opt-in with the last announced version per node, and timestamps. Unsubscribing deletes all of it (SQLite `secure_delete`). Logs contain no addresses or tokens.
 
 - Addresses, Matrix rooms, webhook secrets and manage tokens are encrypted with AES-256-GCM using a key derived from `DATA_KEY`. Lookups use HMAC-SHA256 blind indexes, and confirmation tokens are stored only as HMACs. A copied database file alone reveals neither addresses nor working links.
 - Files are created with mode 0600. The container runs as non-root on a read-only root filesystem.
