@@ -7,6 +7,7 @@
 <label class="form-label" for="q">Knotenname, ID oder MAC (mindestens 3 Zeichen)</label>
 <div class="input-group"><input class="form-control" type="search" id="q" name="q" value="{{.D.Query}}" minlength="3" required>
 <button class="btn btn-primary" type="submit">Suchen</button></div></form>
+<p class="small mt-3 mb-0"><a href="/recover">Bestehende Benachrichtigungen verwalten / Verwalten-Link verloren?</a></p>
 {{if .D.Error}}<div class="alert alert-danger mt-3 mb-0" role="alert">{{.D.Error}}</div>{{end}}
 </div></div>
 {{if .D.Searched}}{{if .D.Results}}

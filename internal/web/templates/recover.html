@@ -1,0 +1,12 @@
+{{define "content"}}<div class="card shadow-sm"><div class="card-body">
+<h1 class="h3">Verwalten-Link anfordern</h1>
+<p class="text-body-secondary">Link verloren? Wir schicken ihn erneut an die Adresse, mit der du dich angemeldet hast (höchstens einmal pro Stunde).</p>
+{{if .D.Channels}}<form method="post" action="/recover">
+<div class="mb-3"><label class="form-label" for="channel">Kanal</label>
+<select class="form-select" id="channel" name="channel">{{range .D.Channels}}<option value="{{.Key}}">{{.Label}}</option>{{end}}</select></div>
+<div class="mb-4"><label class="form-label" for="address">Adresse</label>
+<input class="form-control" type="text" id="address" name="address" autocomplete="off" required aria-describedby="address-help">
+<div id="address-help" class="form-text">E-Mail-Adresse, Matrix-ID oder Webhook-URL, je nach Kanal.</div></div>
+<button type="submit" class="btn btn-primary">Link anfordern</button></form>{{end}}
+{{if .D.BotLink}}<div class="alert alert-info mt-3 mb-0" role="status">Bei Telegram schreibst du dem <a href="{{.D.BotLink}}">Bot</a> <code>/list</code>; er schickt dir den Verwalten-Link.</div>{{end}}
+</div></div>{{end}}

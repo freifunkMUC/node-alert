@@ -4,7 +4,11 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"html/template"
@@ -36,9 +40,11 @@ const (
 	pendingLimit  = 3
 	pendingWindow = 24 * time.Hour
 	testInterval  = time.Minute
-	searchLimit   = 30
-	searchWindow  = time.Minute
-	maxLimitKeys  = 10000
+	// recoverInterval is the minimum gap between recovery messages to one address.
+	recoverInterval = time.Hour
+	searchLimit     = 30
+	searchWindow    = time.Minute
+	maxLimitKeys    = 10000
 )
 
 // Config holds the settings of the web UI.
@@ -54,43 +60,64 @@ type Config struct {
 }
 
 type server struct {
-	cfg       Config
-	st        core.Store
-	senders   map[core.Channel]core.Sender
-	snaps     core.SnapshotProvider
-	texts     core.Texts
-	log       *slog.Logger
-	pages     map[string]*template.Template
-	now       func() time.Time
-	ips       *limiter
-	searchs   *limiter
-	authFails *limiter
-	scrapes   *limiter
-	idxMu     sync.Mutex
-	idxSnap   *core.Snapshot
-	linkSnap  *core.Snapshot
-	links     map[string][]core.Link
-	idx       map[string]core.Node
-	testMu    sync.Mutex
-	tested    map[int64]time.Time
+	cfg        Config
+	st         core.Store
+	senders    map[core.Channel]core.Sender
+	snaps      core.SnapshotProvider
+	texts      core.Texts
+	log        *slog.Logger
+	pages      map[string]*template.Template
+	now        func() time.Time
+	ips        *limiter
+	recoverIPs *limiter
+	searchs    *limiter
+	authFails  *limiter
+	scrapes    *limiter
+	idxMu      sync.Mutex
+	idxSnap    *core.Snapshot
+	linkSnap   *core.Snapshot
+	links      map[string][]core.Link
+	idx        map[string]core.Node
+	testMu     sync.Mutex
+	tested     map[int64]time.Time
+	// recovered limits recovery messages per address; keys are HMACs, never addresses.
+	recovered  *limiter
+	recoverKey []byte
+	// bg tracks detached recovery sends so tests can wait for them.
+	bg sync.WaitGroup
 }
 
 // New returns the HTTP handler of the web UI.
 func New(cfg Config, st core.Store, senders map[core.Channel]core.Sender, snaps core.SnapshotProvider, texts core.Texts, log *slog.Logger) http.Handler {
+	return newServer(cfg, st, senders, snaps, texts, log).handler()
+}
+
+func newServer(cfg Config, st core.Store, senders map[core.Channel]core.Sender, snaps core.SnapshotProvider, texts core.Texts, log *slog.Logger) *server {
 	if log == nil {
 		log = slog.Default()
 	}
 	s := &server{cfg: cfg, st: st, senders: senders, snaps: snaps, texts: texts, log: log,
 		pages: map[string]*template.Template{}, now: time.Now, ips: newLimiter(ipLimit, ipWindow), searchs: newLimiter(searchLimit, searchWindow),
-		authFails: newLimiter(authFailLimit, authFailWindow), scrapes: newLimiter(scrapeLimit, scrapeWindow),
-		tested: map[int64]time.Time{}}
-	for _, p := range []string{"message", "index", "telegram", "confirm", "unsubscribe", "manage", "scrape"} {
+		recoverIPs: newLimiter(ipLimit, ipWindow),
+		authFails:  newLimiter(authFailLimit, authFailWindow), scrapes: newLimiter(scrapeLimit, scrapeWindow),
+		tested: map[int64]time.Time{}, recovered: newLimiter(1, recoverInterval), recoverKey: make([]byte, 32)}
+	if _, err := rand.Read(s.recoverKey); err != nil {
+		panic(err)
+	}
+	for _, p := range []string{"message", "index", "recover", "telegram", "confirm", "unsubscribe", "manage", "scrape"} {
 		s.pages[p] = template.Must(template.ParseFS(templateFS, "templates/base.html", "templates/"+p+".html"))
 	}
+	return s
+}
+
+func (s *server) handler() http.Handler {
+	snaps := s.snaps
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", s.index)
 	mux.HandleFunc("GET /search", s.search)
 	mux.HandleFunc("POST /subscribe", s.subscribe)
+	mux.HandleFunc("GET /recover", s.recoverPage)
+	mux.HandleFunc("POST /recover", s.recoverPost)
 	mux.HandleFunc("GET /confirm/{token}", s.confirmPage)
 	mux.HandleFunc("POST /confirm/{token}", s.confirm)
 	mux.HandleFunc("GET /manage/{token}", s.manage)
@@ -1018,4 +1045,115 @@ func (s *server) unsubscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	plain(w, 200, "unsubscribed")
+}
+
+// --- recover ---
+
+type recoverData struct {
+	Channels []channelOpt
+	BotLink  string // Telegram bot link, "" without Telegram
+}
+
+// addrChannels lists the channels that identify a subscriber by an address.
+func (s *server) addrChannels() []channelOpt {
+	var out []channelOpt
+	for _, c := range s.channels() {
+		if _, deep := isDeepLinker(s.senders[core.Channel(c.Key)]); !deep {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (s *server) botLink() string {
+	for _, sn := range s.senders {
+		if dl, ok := isDeepLinker(sn); ok {
+			l := dl.DeepLink("")
+			l, _, _ = strings.Cut(l, "?")
+			return l
+		}
+	}
+	return ""
+}
+
+func (s *server) recoverPage(w http.ResponseWriter, _ *http.Request) {
+	s.render(w, 200, "recover", "Verwalten-Link", recoverData{Channels: s.addrChannels(), BotLink: s.botLink()})
+}
+
+// recoverPost always answers the same for valid input, whether or not a
+// subscriber exists; lookup and send run detached so they cannot change
+// status, body or timing.
+func (s *server) recoverPost(w http.ResponseWriter, r *http.Request) {
+	now := s.now()
+	if !s.recoverIPs.allow(s.clientIP(r), now) {
+		s.msg(w, r, 429, "Zu viele Anfragen", "Bitte später erneut versuchen.")
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		s.msg(w, r, 400, "Ungültige Anfrage", "Die Anfrage konnte nicht gelesen werden.")
+		return
+	}
+	ch := core.Channel(r.PostForm.Get("channel"))
+	sender, ok := s.senders[ch]
+	if !ok {
+		s.msg(w, r, 400, "Ungültiger Kanal", "Dieser Kanal ist nicht verfügbar.")
+		return
+	}
+	if _, deep := isDeepLinker(sender); deep {
+		s.msg(w, r, 400, "Telegram", "Bei Telegram schreibst du dem Bot /list; er schickt dir den Verwalten-Link.")
+		return
+	}
+	addr, err := sender.ValidateAddress(r.Context(), strings.TrimSpace(r.PostForm.Get("address")))
+	if err != nil {
+		if errors.Is(err, core.ErrInvalidAddress) {
+			s.msg(w, r, 400, "Ungültige Adresse", userError(err))
+		} else {
+			s.log.Warn("address validation failed", "channel", ch, "class", errClass(err))
+			s.msg(w, r, 400, "Ungültige Adresse", "Die Adresse konnte nicht geprüft werden.")
+		}
+		return
+	}
+	s.bg.Add(1)
+	go func() {
+		defer s.bg.Done()
+		s.recoverSend(ch, sender, addr)
+	}()
+	s.msg(w, r, 200, "Verwalten-Link", "Falls für diese Adresse Benachrichtigungen bestehen, haben wir dir den Verwalten-Link geschickt.")
+}
+
+func (s *server) recoverSend(ch core.Channel, sender core.Sender, addr string) {
+	ctx, cancel := context.WithTimeout(context.Background(), sendTimeout)
+	defer cancel()
+	m := hmac.New(sha256.New, s.recoverKey)
+	m.Write([]byte(string(ch) + "\x00" + addr))
+	if !s.recovered.allow(hex.EncodeToString(m.Sum(nil)), s.now()) {
+		return
+	}
+	sub, err := s.st.SubscriberByAddress(ctx, ch, addr)
+	if err != nil {
+		if !errors.Is(err, core.ErrNotFound) {
+			s.log.Warn("recover lookup failed", "channel", ch, "class", errClass(err))
+		}
+		return
+	}
+	ids, err := s.st.NodeIDs(ctx, sub.ID)
+	if err != nil {
+		s.log.Warn("recover node lookup failed", "channel", ch, "class", errClass(err))
+		return
+	}
+	snap := s.snaps.Latest()
+	nodes := make([]core.Node, len(ids))
+	for i, id := range ids {
+		nodes[i] = core.Node{ID: id}
+		if snap != nil {
+			if n, ok := snap.Nodes[id]; ok {
+				nodes[i] = n
+			}
+		}
+	}
+	if err := sender.Send(ctx, sub.Recipient, s.texts.Recover(sub.ManageToken, nodes)); err != nil {
+		s.log.Warn("recover send failed", "subscriber", sub.ID, "channel", ch, "class", errClass(err))
+		return
+	}
+	s.log.Info("manage link recovered", "subscriber", sub.ID, "channel", ch)
 }

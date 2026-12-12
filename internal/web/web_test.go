@@ -228,6 +228,7 @@ func (f *fakeTelegram) DeepLink(t string) string { return "https://t.me/bot?star
 
 type env struct {
 	h     http.Handler
+	srv   *server
 	st    *fakeStore
 	mail  *fakeSender
 	tg    *fakeTelegram
@@ -249,8 +250,8 @@ func newEnv(t *testing.T, mut func(*Config)) *env {
 		mut(&cfg)
 	}
 	texts := core.Texts{Site: "Freifunk Test", URLs: core.URLs{Base: "https://alert.example.org"}}
-	h := New(cfg, e.st, map[core.Channel]core.Sender{core.ChannelEmail: e.mail, core.ChannelTelegram: e.tg}, fakeSnaps{snap}, texts, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	e.h = h
+	e.srv = newServer(cfg, e.st, map[core.Channel]core.Sender{core.ChannelEmail: e.mail, core.ChannelTelegram: e.tg}, fakeSnaps{snap}, texts, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	e.h = e.srv.handler()
 	e.snaps = fakeSnaps{snap}
 	return e
 }
@@ -688,4 +689,66 @@ func TestLogo(t *testing.T) {
 	if !strings.Contains(e.code(t, "GET", "/", nil, 200).Body.String(), `<img src="/logo" alt="" height="32">`) {
 		t.Error("navbar img missing")
 	}
+}
+
+func (e *env) addSub(addr string, ids ...string) {
+	nodes := map[string]bool{}
+	for _, id := range ids {
+		nodes[id] = true
+	}
+	e.st.mu.Lock()
+	defer e.st.mu.Unlock()
+	e.st.subs[1] = core.Subscriber{ID: 1, ManageToken: "mtok", Recipient: core.Recipient{Channel: core.ChannelEmail, Address: addr}}
+	e.st.nodes[1] = nodes
+}
+
+func rec(addr string) url.Values { return url.Values{"channel": {"email"}, "address": {addr}} }
+
+func TestRecover(t *testing.T) {
+	e := newEnv(t, nil)
+	e.addSub("a@b.de", "aa0000000001")
+	w1 := e.code(t, "POST", "/recover", rec("A@b.de"), 200)
+	e.srv.bg.Wait()
+	if len(e.mail.sent) != 1 || !strings.Contains(e.mail.sent[0].Text, "https://alert.example.org/manage/mtok") || !strings.Contains(e.mail.sent[0].Text, "aa0000000001") {
+		t.Fatalf("sent: %+v", e.mail.sent)
+	}
+	w2 := e.code(t, "POST", "/recover", rec("nobody@b.de"), 200)
+	e.srv.bg.Wait()
+	if len(e.mail.sent) != 1 {
+		t.Fatalf("unknown address got a message")
+	}
+	if w1.Body.String() != w2.Body.String() {
+		t.Fatal("responses differ")
+	}
+	e.code(t, "POST", "/recover", rec("a@b.de"), 200) // within the hour
+	e.srv.bg.Wait()
+	if len(e.mail.sent) != 1 {
+		t.Fatalf("second request sent again: %d", len(e.mail.sent))
+	}
+	e.srv.now = func() time.Time { return time.Now().Add(2 * time.Hour) }
+	e.code(t, "POST", "/recover", rec("a@b.de"), 200)
+	e.srv.bg.Wait()
+	if len(e.mail.sent) != 2 {
+		t.Fatalf("no message after the interval: %d", len(e.mail.sent))
+	}
+}
+
+func TestRecoverValidation(t *testing.T) {
+	e := newEnv(t, nil)
+	e.code(t, "POST", "/recover", rec("nope"), 400)
+	e.code(t, "POST", "/recover", url.Values{"channel": {"telegram"}, "address": {"x"}}, 400)
+	e.code(t, "POST", "/recover", url.Values{"channel": {"sms"}, "address": {"x"}}, 400)
+	w := e.code(t, "GET", "/recover", nil, 200)
+	if b := w.Body.String(); !strings.Contains(b, "https://t.me/bot") || strings.Contains(b, `value="telegram"`) {
+		t.Fatalf("form: %s", b)
+	}
+}
+
+func TestRecoverRateLimit(t *testing.T) {
+	e := newEnv(t, nil)
+	for i := 0; i < ipLimit; i++ {
+		e.code(t, "POST", "/recover", rec(fmt.Sprintf("u%d@b.de", i)), 200)
+	}
+	e.code(t, "POST", "/recover", rec("zz@b.de"), 429)
+	e.srv.bg.Wait()
 }

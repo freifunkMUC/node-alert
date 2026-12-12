@@ -161,6 +161,22 @@ func (t Texts) Test(manageToken string) Message {
 	}
 }
 
+// Recover re-sends the manage link on request from the recovery form.
+func (t Texts) Recover(manageToken string, nodes []Node) Message {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Für diese Adresse bestehen Benachrichtigungen von %s für folgende Knoten:\n", t.Site)
+	for _, n := range nodes {
+		b.WriteString("- " + label(n) + "\n")
+	}
+	b.WriteString("\nWarst du das nicht, ignoriere diese Nachricht; es wurde nichts geändert.")
+	b.WriteString(t.footer(manageToken))
+	return Message{
+		Kind: EventTest, Subject: t.Site + ": Deine Knoten-Benachrichtigungen",
+		Text:      b.String(),
+		ActionURL: t.URLs.Manage(manageToken), UnsubscribeURL: t.URLs.Unsubscribe(manageToken),
+	}
+}
+
 // Confirmed is the chat reply after a messenger-side confirmation.
 func (t Texts) Confirmed(manageToken string) string {
 	return "Bestätigt. Du wirst benachrichtigt, wenn deine Knoten offline gehen." + t.footer(manageToken)
