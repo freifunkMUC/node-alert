@@ -84,8 +84,10 @@ func run(log *slog.Logger) error {
 	}
 	defer func() { _ = st.Close() }()
 
+	warnLegacy(ctx, cfg, st, log)
+
 	texts := core.Texts{Site: cfg.SiteName, Loc: loc, VerifyTTL: cfg.VerifyTTL, HelpURL: cfg.FirmwareHelpURL,
-		URLs: core.URLs{Base: cfg.BaseURL, NodeTemplate: cfg.NodeURL}}
+		URLs: core.URLs{Base: cfg.BaseURL, NodeTemplate: cfg.NodeURL, SourceTemplates: cfg.SourceNodeURLs}}
 	senders := map[core.Channel]core.Sender{}
 	var bot *telegram.Bot
 	if cfg.SMTPHost != "" {
@@ -147,12 +149,13 @@ func run(log *slog.Logger) error {
 		MassOutageWindow: cfg.MassOutageWindow, MassOutageMin: cfg.MassOutageMin,
 		MassOutageRatio: cfg.MassOutageRatio, Metrics: metrics,
 		Updates: updates, UpdateOutdatedAfter: cfg.FirmwareOutdatedAfter,
-	}, st, source.New(cfg.DataURL, &http.Client{Timeout: time.Minute}), senders, texts, log)
+		FirmwareSources: cfg.FirmwareSources, LegacySource: cfg.LegacySource,
+	}, st, newFetcher(cfg, log), senders, texts, log)
 
 	handler := web.New(web.Config{
 		SiteName: cfg.SiteName, PrivacyURL: cfg.PrivacyURL, ImprintURL: cfg.ImprintURL,
 		MaxNodes: cfg.MaxNodes, VerifyTTL: cfg.VerifyTTL, OfflineAfter: cfg.OfflineAfter,
-		TrustProxy: cfg.TrustProxy, Logo: cfg.Logo, LogoType: cfg.LogoType, Favicon: cfg.Favicon, FaviconType: cfg.FaviconType, Updates: updates,
+		MultiSource: cfg.DataURL == "", TrustProxy: cfg.TrustProxy, Logo: cfg.Logo, LogoType: cfg.LogoType, Favicon: cfg.Favicon, FaviconType: cfg.FaviconType, Updates: updates,
 	}, st, senders, mon, texts, log)
 
 	srv := &http.Server{
@@ -212,4 +215,44 @@ func run(log *slog.Logger) error {
 	bg.Wait() // a running cycle finishes its sends first
 	log.Info("stopped")
 	return err
+}
+
+// newFetcher is a single Fetcher for DATA_URL, otherwise a Multi over SOURCES
+// and the federation export of a freifunk-map-modern instance.
+func newFetcher(cfg config.Config, log *slog.Logger) monitor.Fetcher {
+	trusted := &http.Client{Timeout: time.Minute}
+	if cfg.DataURL != "" {
+		return source.New(cfg.DataURL, trusted)
+	}
+	mc := source.MultiConfig{Client: trusted, StaleAfter: cfg.StaleAfter, Log: log}
+	for _, s := range cfg.Sources {
+		mc.Static = append(mc.Static, source.Spec{Key: s.Key, URL: s.URL})
+	}
+	if cfg.Federation {
+		mc.FederationInterval = cfg.FederationInterval
+		mc.MaxNodesPerSource, mc.MaxNodesFederation = cfg.FederationMaxNodesPerSource, cfg.FederationMaxNodes
+		mc.Export = &source.ExportConfig{URL: cfg.FederationURL, Include: cfg.FederationInclude, Exclude: cfg.FederationExclude}
+	}
+	return source.NewMulti(mc)
+}
+
+// warnLegacy warns when several sources are configured without LEGACY_SOURCE
+// while stored node states have no source: those nodes stay held while missing.
+func warnLegacy(ctx context.Context, cfg config.Config, st core.Store, log *slog.Logger) {
+	if cfg.DataURL != "" || cfg.LegacySource != "" {
+		return
+	}
+	states, err := st.NodeStates(ctx)
+	if err != nil {
+		return
+	}
+	n := 0
+	for _, s := range states {
+		if s.Source == "" {
+			n++
+		}
+	}
+	if n > 0 {
+		log.Warn("stored node states without a source: set LEGACY_SOURCE to the key of the former DATA_URL source, or they are held while missing from the data", "nodes", n)
+	}
 }

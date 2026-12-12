@@ -90,6 +90,8 @@ CREATE TABLE update_notices (
 	notified_at   INTEGER NOT NULL,
 	PRIMARY KEY (subscriber_id, node_id)
 );`,
+	// version 3: source (community) key of a node, empty with a single unnamed source.
+	`ALTER TABLE node_state ADD COLUMN source TEXT NOT NULL DEFAULT '';`,
 }
 
 const keyCheckField = "meta.keycheck"
@@ -741,7 +743,7 @@ func (s *SQLite) SubscribedNodeIDs(ctx context.Context) ([]string, error) {
 }
 
 func (s *SQLite) NodeStates(ctx context.Context) (map[string]core.NodeState, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT node_id, hostname, domain, online, alert, changed_at, attempts, retry, retry_kind FROM node_state`)
+	rows, err := s.db.QueryContext(ctx, `SELECT node_id, hostname, domain, source, online, alert, changed_at, attempts, retry, retry_kind FROM node_state`)
 	if err != nil {
 		return nil, err
 	}
@@ -756,7 +758,7 @@ func (s *SQLite) NodeStates(ctx context.Context) (map[string]core.NodeState, err
 			retry   string
 			kind    string
 		)
-		if err := rows.Scan(&st.NodeID, &st.Hostname, &st.Domain, &online, &alert, &changed, &st.Attempts, &retry, &kind); err != nil {
+		if err := rows.Scan(&st.NodeID, &st.Hostname, &st.Domain, &st.Source, &online, &alert, &changed, &st.Attempts, &retry, &kind); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(retry), &st.Retry); err != nil {
@@ -788,11 +790,11 @@ func (s *SQLite) PutNodeState(ctx context.Context, st core.NodeState) error {
 		return fmt.Errorf("put node state: %w", err)
 	}
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO node_state (node_id, hostname, domain, online, alert, changed_at, attempts, retry, retry_kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(node_id) DO UPDATE SET hostname = excluded.hostname, domain = excluded.domain, online = excluded.online,
+		`INSERT INTO node_state (node_id, hostname, domain, source, online, alert, changed_at, attempts, retry, retry_kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(node_id) DO UPDATE SET hostname = excluded.hostname, domain = excluded.domain, source = excluded.source, online = excluded.online,
 		   alert = excluded.alert, changed_at = excluded.changed_at, attempts = excluded.attempts,
 		   retry = excluded.retry, retry_kind = excluded.retry_kind`,
-		st.NodeID, st.Hostname, st.Domain, online, int(st.Alert), toUnix(st.ChangedAt), st.Attempts, string(rj), string(st.RetryKind))
+		st.NodeID, st.Hostname, st.Domain, st.Source, online, int(st.Alert), toUnix(st.ChangedAt), st.Attempts, string(rj), string(st.RetryKind))
 	if err != nil {
 		return fmt.Errorf("put node state: %w", err)
 	}

@@ -54,6 +54,7 @@ type Config struct {
 	MaxNodes                         int
 	VerifyTTL, OfflineAfter          time.Duration
 	TrustProxy                       bool
+	MultiSource                      bool   // several communities: show them, offer the selector
 	Logo                             []byte // optional, shown in the navbar and served at /logo
 	LogoType                         string
 	Favicon                          []byte // optional, replaces the built-in /favicon.ico
@@ -434,6 +435,7 @@ func (s *server) online(snap *core.Snapshot, n core.Node) bool {
 
 type nodeView struct {
 	ID, Hostname  string
+	Community     string // display name of the node's source; empty with a single source
 	Online, Known bool
 	Mesh          []nodeView // other nodes of the same mesh cloud
 }
@@ -452,10 +454,62 @@ func (s *server) meshViews(snap *core.Snapshot, id string, skip map[string]bool)
 func (s *server) view(snap *core.Snapshot, id string) nodeView {
 	if snap != nil {
 		if n, ok := snap.Nodes[id]; ok {
-			return nodeView{ID: id, Hostname: hostOrID(n), Online: s.online(snap, n), Known: true}
+			return nodeView{ID: id, Hostname: hostOrID(n), Community: s.community(snap, n), Online: s.online(snap, n), Known: true}
 		}
 	}
 	return nodeView{ID: id, Hostname: id}
+}
+
+// community returns the display name of n's source in multi mode, else "".
+func (s *server) community(snap *core.Snapshot, n core.Node) string {
+	if !s.cfg.MultiSource || n.Source == "" {
+		return ""
+	}
+	return snap.SourceLabel(n.Source)
+}
+
+type communityOpt struct {
+	Key, Label string
+	Selected   bool
+}
+
+// communities lists the sources that currently have nodes, sorted by display
+// name; sel (if it is one of them) is marked selected and returned as valid.
+func (s *server) communities(snap *core.Snapshot, sel string) ([]communityOpt, string) {
+	if !s.cfg.MultiSource || snap == nil || !snap.Multi() {
+		return nil, ""
+	}
+	// Sources of one community (federation) share one option.
+	byGroup := map[string]*communityOpt{}
+	labelKey := map[string]string{}
+	valid := ""
+	for k, si := range snap.Sources {
+		if si.Nodes == 0 {
+			continue
+		}
+		g := snap.Group(k)
+		if g == sel {
+			valid = g
+		}
+		if o := byGroup[g]; o == nil {
+			byGroup[g] = &communityOpt{Key: g, Label: snap.SourceLabel(k), Selected: g == sel}
+			labelKey[g] = k
+		} else if k < labelKey[g] {
+			o.Label, labelKey[g] = snap.SourceLabel(k), k
+		}
+	}
+	opts := make([]communityOpt, 0, len(byGroup))
+	for _, o := range byGroup {
+		opts = append(opts, *o)
+	}
+	sort.Slice(opts, func(i, j int) bool {
+		a, b := strings.ToLower(opts[i].Label), strings.ToLower(opts[j].Label)
+		if a != b {
+			return a < b
+		}
+		return opts[i].Key < opts[j].Key
+	})
+	return opts, valid
 }
 
 func hostOrID(n core.Node) string {
@@ -494,18 +548,21 @@ func (s *server) channels() []channelOpt {
 // --- search ---
 
 type indexData struct {
-	Query     string
-	Error     string
-	Searched  bool
-	Truncated bool
-	MaxNodes  int
-	Results   []nodeView
-	Channels  []channelOpt
-	Updates   bool // offer the firmware update opt-in
+	Query       string
+	Error       string
+	Searched    bool
+	Truncated   bool
+	MaxNodes    int
+	Results     []nodeView
+	Communities []communityOpt // selector options, empty with a single source
+	Channels    []channelOpt
+	Updates     bool // offer the firmware update opt-in
 }
 
-func (s *server) index(w http.ResponseWriter, _ *http.Request) {
-	s.render(w, 200, "index", "Start", indexData{MaxNodes: s.cfg.MaxNodes})
+func (s *server) index(w http.ResponseWriter, r *http.Request) {
+	d := indexData{MaxNodes: s.cfg.MaxNodes}
+	d.Communities, _ = s.communities(s.snaps.Latest(), r.URL.Query().Get("c"))
+	s.render(w, 200, "index", "Start", d)
 }
 
 func (s *server) search(w http.ResponseWriter, r *http.Request) {
@@ -520,6 +577,8 @@ func (s *server) search(w http.ResponseWriter, r *http.Request) {
 	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	d := indexData{Query: q, MaxNodes: s.cfg.MaxNodes, Channels: s.channels(), Updates: s.cfg.Updates != nil}
+	var comm string
+	d.Communities, comm = s.communities(snap, r.URL.Query().Get("c"))
 	if len([]rune(q)) < 3 {
 		d.Error = "Bitte mindestens 3 Zeichen eingeben."
 		s.render(w, 200, "index", "Suche", d)
@@ -528,6 +587,9 @@ func (s *server) search(w http.ResponseWriter, r *http.Request) {
 	id, low := normID(q), strings.ToLower(q)
 	var hits []core.Node
 	for _, n := range snap.Nodes {
+		if comm != "" && snap.Group(n.Source) != comm {
+			continue
+		}
 		if n.ID == id || (n.MAC != "" && normID(n.MAC) == id) || strings.Contains(strings.ToLower(n.Hostname), low) {
 			hits = append(hits, n)
 		}
@@ -538,7 +600,7 @@ func (s *server) search(w http.ResponseWriter, r *http.Request) {
 	}
 	d.Searched = true
 	for _, n := range hits {
-		v := nodeView{ID: n.ID, Hostname: hostOrID(n), Online: s.online(snap, n), Known: true}
+		v := nodeView{ID: n.ID, Hostname: hostOrID(n), Community: s.community(snap, n), Online: s.online(snap, n), Known: true}
 		v.Mesh = s.meshViews(snap, n.ID, nil)
 		d.Results = append(d.Results, v)
 	}

@@ -67,8 +67,12 @@ type Node struct {
 	Hostname string
 	Domain   string // mesh domain/segment, may be empty
 	MAC      string // e.g. "aa:00:00:00:00:01", may be empty
-	LastSeen time.Time
-	Stats    *NodeStats // nil when the data has no statistics for the node
+	Source   string // source (community) key; empty with a single unnamed source
+	// Community is the display name of the source (federation directory name),
+	// empty if unknown; messages fall back to Source.
+	Community string
+	LastSeen  time.Time
+	Stats     *NodeStats // nil when the data has no statistics for the node
 }
 
 // NodeStats are the statistics a node reports (public map data).
@@ -112,6 +116,67 @@ type Snapshot struct {
 	// nodes, VPN uplinks excluded), keyed by node id.
 	Mesh  map[string][]string
 	Links []Link // all links between known nodes
+	// Sources is set (possibly empty) when the data merges several sources and
+	// nil with a single unnamed source. Timestamp is then the fetch time of the
+	// cycle and every LastSeen is shifted onto it, see source.Multi.
+	Sources map[string]SourceInfo
+	// HeldNodes lists nodes of healthy sources whose time is unusable (empty or
+	// unparsable): they are kept, but their state must not change.
+	HeldNodes map[string]bool
+}
+
+// SourceInfo describes one source of a merged snapshot.
+type SourceInfo struct {
+	Name string // display name, e.g. the community name; may be empty
+	// Community is the community key (federation); several sources of one
+	// community share it. Empty: the source key itself.
+	Community string
+	Held      bool // data unusable this cycle: node states must not change
+	Nodes     int  // nodes the source contributed
+	// Reason is one of the Held* codes while Held.
+	Reason string
+	// Unusable counts nodes without a usable last-seen time, InvalidIDs the
+	// entries skipped for an invalid node id.
+	Unusable, InvalidIDs int
+	// Timestamp is the generation time of the source's data (its own clock);
+	// zero if it never delivered any.
+	Timestamp time.Time
+}
+
+// Reasons a source is held.
+const (
+	HeldFetchFailed  = "fetch_failed"
+	HeldParseError   = "parse_error"
+	HeldStale        = "stale"
+	HeldFuture       = "future"
+	HeldRejected     = "rejected"      // node count drop or id overlap too low
+	HeldCap          = "cap"           // node limits of the federation
+	HeldExportFailed = "export_failed" // the federation export could not be read
+)
+
+// HeldReasons lists all Held* codes.
+var HeldReasons = []string{HeldFetchFailed, HeldParseError, HeldStale, HeldFuture, HeldRejected, HeldCap, HeldExportFailed}
+
+// Multi reports whether the snapshot merges several named sources.
+func (s *Snapshot) Multi() bool { return s != nil && s.Sources != nil }
+
+// Group returns the community key of a source, falling back to the source key.
+func (s *Snapshot) Group(key string) string {
+	if c := s.Sources[key].Community; c != "" {
+		return c
+	}
+	return key
+}
+
+// SourceLabel returns the display name of a source, falling back to its key.
+func (s *Snapshot) SourceLabel(key string) string {
+	if key == "" {
+		return ""
+	}
+	if n := s.Sources[key].Name; n != "" {
+		return n
+	}
+	return key
 }
 
 // MeshPartners returns the other nodes of id's mesh cloud, sorted by id;
@@ -156,6 +221,7 @@ type NodeState struct {
 	NodeID    string
 	Hostname  string
 	Domain    string // last known domain, for nodes missing from the data
+	Source    string // last known source key; empty if never seen in multi mode
 	Online    bool
 	Alert     AlertState
 	ChangedAt time.Time // time of the last online/offline transition

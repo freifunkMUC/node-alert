@@ -33,6 +33,13 @@ type Config struct {
 	// outdated UpdateOutdatedAfter after the release (0: never).
 	Updates             core.UpdateChecker
 	UpdateOutdatedAfter time.Duration
+	// FirmwareSources lists the sources (communities) whose nodes get firmware
+	// notices when the data merges several sources; ignored with a single one.
+	FirmwareSources []string
+	// LegacySource is the source key assumed for stored node states without one
+	// (created with a single unnamed source); applied when read and persisted
+	// with the node's next state change.
+	LegacySource string
 }
 
 // Fetcher provides map snapshots.
@@ -62,8 +69,17 @@ type Monitor struct {
 
 // seen is the in-memory history entry of a node.
 type seen struct {
-	domain string
-	at     time.Time
+	domain, source, group string
+	at                    time.Time
+}
+
+// group is the mass-outage grouping key of a node: its domain, and with
+// several sources the source as well.
+func group(multi bool, source, domain string) string {
+	if multi {
+		return source + "/" + domain
+	}
+	return domain
 }
 
 // New creates a Monitor.
@@ -107,26 +123,58 @@ func (m *Monitor) Cycle(ctx context.Context, now time.Time) error {
 		m.log.Error("fetch failed", "err", err)
 		return err
 	}
-	m.cfg.Metrics.Data(snap.Timestamp, len(snap.Nodes))
 	T := snap.Timestamp
-	age := now.Sub(T)
-	if age > m.cfg.StaleAfter {
-		m.latest.Store(&snap)
-		result = opsmetrics.CycleStale
-		m.log.Warn("data is stale, skipping cycle", "age", age.Round(time.Second))
-		return nil
+	multi := snap.Multi()
+	if !multi {
+		m.cfg.Metrics.Data(snap.Timestamp, len(snap.Nodes))
 	}
-	if -age > m.cfg.StaleAfter {
-		result = opsmetrics.CycleFuture
-		m.log.Warn("data is from the future, skipping cycle", "ahead", (-age).Round(time.Second))
-		return nil
-	}
-	if n := len(snap.Nodes); m.lastCount > 0 && 2*n < m.lastCount {
-		m.dropRejects++
-		if m.dropRejects <= maxDropRejects {
-			result = opsmetrics.CycleRejectedDrop
-			m.log.Warn("node count dropped by more than half, skipping cycle", "nodes", n, "previous", m.lastCount)
+	if multi {
+		// Staleness and count drops are judged per source (source.Multi); the
+		// nodes of unhealthy sources are held below.
+		healthy := 0
+		var newest time.Time
+		held := map[string]int{}
+		for _, si := range snap.Sources {
+			if si.Held {
+				held[si.Reason]++
+				continue
+			}
+			healthy++
+			if si.Timestamp.After(newest) {
+				newest = si.Timestamp
+			}
+		}
+		m.cfg.Metrics.SourceHealth(len(snap.Sources), healthy, held)
+		if healthy > 0 {
+			// the data age is that of the freshest healthy source, not the fetch time
+			m.cfg.Metrics.Data(newest, len(snap.Nodes))
+		}
+		if len(snap.Sources) > 0 && healthy == 0 {
+			m.latest.Store(&snap)
+			result = opsmetrics.CycleStale
+			m.log.Warn("no healthy source, skipping cycle", "sources", len(snap.Sources))
 			return nil
+		}
+	} else {
+		age := now.Sub(T)
+		if age > m.cfg.StaleAfter {
+			m.latest.Store(&snap)
+			result = opsmetrics.CycleStale
+			m.log.Warn("data is stale, skipping cycle", "age", age.Round(time.Second))
+			return nil
+		}
+		if -age > m.cfg.StaleAfter {
+			result = opsmetrics.CycleFuture
+			m.log.Warn("data is from the future, skipping cycle", "ahead", (-age).Round(time.Second))
+			return nil
+		}
+		if n := len(snap.Nodes); m.lastCount > 0 && 2*n < m.lastCount {
+			m.dropRejects++
+			if m.dropRejects <= maxDropRejects {
+				result = opsmetrics.CycleRejectedDrop
+				m.log.Warn("node count dropped by more than half, skipping cycle", "nodes", n, "previous", m.lastCount)
+				return nil
+			}
 		}
 	}
 	m.dropRejects = 0
@@ -158,6 +206,7 @@ func (m *Monitor) Cycle(ctx context.Context, now time.Time) error {
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, maxConcurrentSends)
 	var offlineN, onlineN, suppressed, retried atomic.Int32
+	heldN, unknownN := 0, 0
 	var tally opsmetrics.States
 	var tallyMu sync.Mutex
 	count := func(ns core.NodeState) {
@@ -182,18 +231,44 @@ func (m *Monitor) Cycle(ctx context.Context, now time.Time) error {
 	for _, id := range ids {
 		st, hasState := states[id]
 		node, present := snap.Nodes[id]
+		src := ""
+		if multi {
+			// Only act on nodes whose source delivered usable data this cycle:
+			// a missing node is not offline when its source is unknown or unhealthy.
+			src = node.Source
+			if !present {
+				src = st.Source
+				if src == "" {
+					src = m.cfg.LegacySource
+				}
+			}
+			si, known := snap.Sources[src]
+			if src == "" || !known || si.Held || (present && snap.HeldNodes[id]) {
+				if src == "" || !known {
+					unknownN++
+				} else {
+					heldN++
+				}
+				m.log.Debug("node held", "node", id, "source", src, "known", known)
+				if hasState {
+					count(st)
+				}
+				continue
+			}
+		}
 		domain := node.Domain
 		if !present {
 			domain = st.Domain
 			if h, ok := m.hist[id]; domain == "" && ok {
 				domain = h.domain
 			}
-			node = core.Node{ID: id, Hostname: st.Hostname, Domain: domain, LastSeen: T.Add(-m.cfg.OfflineAfter)}
+			node = core.Node{ID: id, Hostname: st.Hostname, Domain: domain, Source: src, Community: snap.Sources[src].Name, LastSeen: T.Add(-m.cfg.OfflineAfter)}
 		}
+		grp := group(multi, src, domain)
 		offline := !present || T.Sub(node.LastSeen) > m.cfg.OfflineAfter
 
 		if !hasState {
-			ns := core.NodeState{NodeID: id, Hostname: node.Hostname, Domain: domain, Online: !offline, Alert: core.AlertNone, ChangedAt: T}
+			ns := core.NodeState{NodeID: id, Hostname: node.Hostname, Domain: domain, Source: src, Online: !offline, Alert: core.AlertNone, ChangedAt: T}
 			if offline {
 				ns.ChangedAt = node.LastSeen
 			}
@@ -212,8 +287,12 @@ func (m *Monitor) Cycle(ctx context.Context, now time.Time) error {
 			ns.Domain = domain
 			changed = true
 		}
+		if multi && ns.Source != src {
+			ns.Source = src
+			changed = true
+		}
 		// hold: a mass outage or missing history makes offline alerts wait.
-		hold := !warm || global || domains[domain]
+		hold := !warm || global || domains[grp]
 		deliverOffline := false
 		switch {
 		case st.Online && offline:
@@ -324,6 +403,12 @@ func (m *Monitor) Cycle(ctx context.Context, now time.Time) error {
 	}
 	wg.Wait()
 	m.cfg.Metrics.Evaluated(len(ids), tally, len(domains), global, warm)
+	if multi {
+		m.cfg.Metrics.HeldNodes(heldN, unknownN)
+		if heldN+unknownN > 0 {
+			m.log.Info("nodes held", "source_unhealthy", heldN, "source_unknown", unknownN)
+		}
+	}
 	result = opsmetrics.CycleOK
 	m.updateNotices(ctx, snap, ids, global, domains, now)
 
@@ -351,9 +436,13 @@ func (m *Monitor) updateNotices(ctx context.Context, snap core.Snapshot, ids []s
 	var tally opsmetrics.Updates
 	var due []core.Node
 	infos := map[string]core.UpdateInfo{}
+	multi := snap.Multi()
 	for _, id := range ids {
 		n, ok := snap.Nodes[id]
 		if !ok || snap.Timestamp.Sub(n.LastSeen) > m.cfg.OfflineAfter {
+			continue
+		}
+		if multi && (!slices.Contains(m.cfg.FirmwareSources, n.Source) || snap.Sources[n.Source].Held || snap.HeldNodes[id]) {
 			continue
 		}
 		info, known := m.cfg.Updates.Check(n)
@@ -364,7 +453,7 @@ func (m *Monitor) updateNotices(ctx context.Context, snap core.Snapshot, ids []s
 			tally.Current++
 		default:
 			tally.Available++
-			if global || domains[n.Domain] {
+			if global || domains[group(multi, n.Source, n.Domain)] {
 				continue
 			}
 			autoupdater := n.Stats != nil && n.Stats.AutoupdaterEnabled
@@ -504,7 +593,11 @@ func (m *Monitor) put(ctx context.Context, ns core.NodeState) {
 // updateHistory records the last time each node of an accepted snapshot was seen online.
 func (m *Monitor) updateHistory(snap core.Snapshot) {
 	T := snap.Timestamp
+	multi := snap.Multi()
 	for id, n := range snap.Nodes {
+		if multi && (snap.Sources[n.Source].Held || snap.HeldNodes[id]) {
+			continue
+		}
 		at := n.LastSeen
 		if at.IsZero() {
 			continue
@@ -516,7 +609,7 @@ func (m *Monitor) updateHistory(snap core.Snapshot) {
 		if at.After(h.at) {
 			h.at = at
 		}
-		h.domain = n.Domain
+		h.domain, h.source, h.group = n.Domain, n.Source, group(multi, n.Source, n.Domain)
 		m.hist[id] = h
 	}
 }
@@ -528,6 +621,7 @@ func (m *Monitor) outages(snap core.Snapshot) (bool, map[string]bool) {
 	T := snap.Timestamp
 	edge := T.Add(-m.cfg.OfflineAfter)
 	start := edge.Add(-m.cfg.MassOutageWindow)
+	multi := snap.Multi()
 	var all counts
 	per := map[string]*counts{}
 	for id, h := range m.hist {
@@ -535,10 +629,15 @@ func (m *Monitor) outages(snap core.Snapshot) (bool, map[string]bool) {
 			delete(m.hist, id)
 			continue
 		}
-		c := per[h.domain]
+		if multi {
+			if si, ok := snap.Sources[h.source]; !ok || si.Held || snap.HeldNodes[id] {
+				continue // no usable data of its source: neither base nor outage
+			}
+		}
+		c := per[h.group]
 		if c == nil {
 			c = &counts{}
-			per[h.domain] = c
+			per[h.group] = c
 		}
 		c.base++
 		all.base++

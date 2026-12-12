@@ -113,3 +113,19 @@ func TestFirmwareMetrics(t *testing.T) {
 		}
 	}
 }
+
+func TestSourceMetricsOnlyWithSeveralSources(t *testing.T) {
+	r := New()
+	_, out := scrape(t, r, fakeStore{})
+	if strings.Contains(out, "node_alert_sources") || strings.Contains(out, "node_alert_held_nodes") {
+		t.Error("single mode must not emit source metrics")
+	}
+	r.SourceHealth(200, 190, map[string]int{"stale": 7, "fetch_failed": 3})
+	r.HeldNodes(3, 1)
+	_, out = scrape(t, r, fakeStore{})
+	for _, want := range []string{`node_alert_sources{state="total"} 200`, `node_alert_sources{state="held"} 10`, `node_alert_held_nodes{reason="source_unknown"} 1`, `node_alert_held_sources{reason="stale"} 7`, `node_alert_held_sources{reason="cap"} 0`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+}

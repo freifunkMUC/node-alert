@@ -67,6 +67,13 @@ type Registry struct {
 	fw           map[string]*fwStat
 	updates      Updates
 	updatesSet   bool
+
+	// Several sources only: aggregates, never one series per source (federation
+	// has ~200 sources; per-source detail is in the logs).
+	multi                      bool
+	srcTotal, srcHealthy       int
+	srcHeld                    map[string]int
+	heldUnhealthy, heldUnknown int
 }
 
 // New creates a Registry.
@@ -114,6 +121,27 @@ func (r *Registry) FirmwareStates(u Updates) {
 	}
 	r.mu.Lock()
 	r.updates, r.updatesSet = u, true
+	r.mu.Unlock()
+}
+
+// SourceHealth records how many sources the last fetch had and how many were healthy.
+func (r *Registry) SourceHealth(total, healthy int, heldByReason map[string]int) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.multi, r.srcTotal, r.srcHealthy, r.srcHeld = true, total, healthy, heldByReason
+	r.mu.Unlock()
+}
+
+// HeldNodes records subscribed nodes left untouched in the last cycle because
+// their source was unhealthy or unknown.
+func (r *Registry) HeldNodes(unhealthy, unknown int) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.heldUnhealthy, r.heldUnknown = unhealthy, unknown
 	r.mu.Unlock()
 }
 
@@ -209,6 +237,8 @@ func (r *Registry) write(p *promtext.Writer, stats core.StoreStats) {
 		fw[k] = *v
 	}
 	upd, updSet := r.updates, r.updatesSet
+	multi, srcTotal, srcHealthy, heldU, heldK := r.multi, r.srcTotal, r.srcHealthy, r.heldUnhealthy, r.heldUnknown
+	srcHeld := r.srcHeld
 	r.mu.Unlock()
 
 	sort.Slice(sends, func(i, j int) bool {
@@ -244,6 +274,20 @@ func (r *Registry) write(p *promtext.Writer, stats core.StoreStats) {
 	g("node_alert_mass_outage_active", "Domains in mass outage (scope domain) or 0/1 (scope global).", promtext.Labels{"scope": "domain"}, float64(od))
 	g("node_alert_mass_outage_active", "Domains in mass outage (scope domain) or 0/1 (scope global).", promtext.Labels{"scope": "global"}, b2f(og))
 	g("node_alert_warmup", "1 while the history is too short for offline alerts.", nil, b2f(warm))
+
+	if multi {
+		for _, x := range []struct {
+			state string
+			n     int
+		}{{"total", srcTotal}, {"healthy", srcHealthy}, {"held", srcTotal - srcHealthy}} {
+			g("node_alert_sources", "Data sources in the last fetch by state (held: data unusable, nodes untouched).", promtext.Labels{"state": x.state}, float64(x.n))
+		}
+		for _, reason := range core.HeldReasons {
+			g("node_alert_held_sources", "Held sources in the last fetch by reason.", promtext.Labels{"reason": reason}, float64(srcHeld[reason]))
+		}
+		g("node_alert_held_nodes", "Subscribed nodes left untouched in the last cycle, by reason.", promtext.Labels{"reason": "source_unhealthy"}, float64(heldU))
+		g("node_alert_held_nodes", "Subscribed nodes left untouched in the last cycle, by reason.", promtext.Labels{"reason": "source_unknown"}, float64(heldK))
+	}
 
 	branches := make([]string, 0, len(fw))
 	for b := range fw {

@@ -9,29 +9,52 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/freifunkMUC/node-alert/internal/core"
 )
 
+// SourceSpec is one SOURCES entry.
+type SourceSpec struct {
+	Key, URL string
+}
+
+var sourceKeyRe = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
+var nodeURLVarRe = regexp.MustCompile(`^SOURCE_([A-Z0-9_]+)_NODE_URL(_FILE)?$`)
+
 type Config struct {
-	Listen        string        // LISTEN, default ":8080"
-	MetricsListen string        // METRICS_LISTEN, default empty (disabled): internal address for /metrics
-	BaseURL       string        // BASE_URL, public URL, required
-	DataURL       string        // DATA_URL, meshviewer.json, required
-	DBPath        string        // DB_PATH, default "/data/node-alert.sqlite3"
-	SiteName      string        // SITE_NAME, default "Freifunk"
-	TimeZone      string        // TZ_NAME, default "Europe/Berlin"
-	NodeURL       string        // NODE_URL, map link template with {id}
-	PrivacyURL    string        // PRIVACY_URL
-	ImprintURL    string        // IMPRINT_URL
-	Logo          []byte        // LOGO_FILE: path to an SVG, PNG or WebP (at most 512 KiB), read at startup
-	LogoType      string        // MIME type of Logo
-	Favicon       []byte        // FAVICON_FILE: path to an ICO, SVG or PNG (at most 512 KiB); default is built in
-	FaviconType   string        // MIME type of Favicon
-	PollInterval  time.Duration // POLL_INTERVAL, default 1m
-	OfflineAfter  time.Duration // OFFLINE_AFTER, default 15m
-	StaleAfter    time.Duration // STALE_AFTER, default 10m: skip cycles on older data
+	Listen        string // LISTEN, default ":8080"
+	MetricsListen string // METRICS_LISTEN, default empty (disabled): internal address for /metrics
+	BaseURL       string // BASE_URL, public URL, required
+	DataURL       string // DATA_URL, meshviewer.json; one of DATA_URL, SOURCES, FEDERATION is required
+	DBPath        string // DB_PATH, default "/data/node-alert.sqlite3"
+	SiteName      string // SITE_NAME, default "Freifunk"
+	TimeZone      string // TZ_NAME, default "Europe/Berlin"
+	NodeURL       string // NODE_URL, map link template with {id}
+	// Several communities (all optional, DATA_URL excludes them).
+	Sources                     []SourceSpec      // SOURCES: key=url,key=url
+	SourceNodeURLs              map[string]string // SOURCE_<KEY>_NODE_URL, keyed by core.TemplateKey
+	Federation                  bool              // FEDERATION: read the sources of a freifunk-map-modern federation export
+	FederationURL               string            // FEDERATION_URL
+	FederationInterval          time.Duration     // FEDERATION_INTERVAL, default 5m: fetch pace of federation sources
+	FederationInclude           []string          // FEDERATION_INCLUDE: community keys (match the community or any of its keys)
+	FederationExclude           []string          // FEDERATION_EXCLUDE: community keys
+	FederationMaxNodes          int               // FEDERATION_MAX_NODES, default 200000 in total
+	FederationMaxNodesPerSource int               // FEDERATION_MAX_NODES_PER_SOURCE, default 20000
+	FirmwareSources             []string          // FIRMWARE_SOURCES: source keys that get firmware notices
+	LegacySource                string            // LEGACY_SOURCE: source key of node states stored before several sources
+	PrivacyURL                  string            // PRIVACY_URL
+	ImprintURL                  string            // IMPRINT_URL
+	Logo                        []byte            // LOGO_FILE: path to an SVG, PNG or WebP (at most 512 KiB), read at startup
+	LogoType                    string            // MIME type of Logo
+	Favicon                     []byte            // FAVICON_FILE: path to an ICO, SVG or PNG (at most 512 KiB); default is built in
+	FaviconType                 string            // MIME type of Favicon
+	PollInterval                time.Duration     // POLL_INTERVAL, default 1m
+	OfflineAfter                time.Duration     // OFFLINE_AFTER, default 15m
+	StaleAfter                  time.Duration     // STALE_AFTER, default 10m: skip cycles on older data
 	// A domain counts as mass outage when at least MassOutageMin nodes and
 	// MassOutageRatio of its nodes went offline within MassOutageWindow.
 	MassOutageMin    int           // MASS_OUTAGE_MIN, default 10
@@ -130,6 +153,16 @@ func Load() (Config, error) {
 	dur(&c.StaleAfter, "STALE_AFTER", 10*time.Minute)
 	dur(&c.MassOutageWindow, "MASS_OUTAGE_WINDOW", 10*time.Minute)
 	dur(&c.VerifyTTL, "VERIFY_TTL", 24*time.Hour)
+	dur(&c.FederationInterval, "FEDERATION_INTERVAL", 5*time.Minute)
+	num(&c.FederationMaxNodes, "FEDERATION_MAX_NODES", 200000)
+	num(&c.FederationMaxNodesPerSource, "FEDERATION_MAX_NODES_PER_SOURCE", 20000)
+	flag(&c.Federation, "FEDERATION", false)
+	c.FederationURL = str("FEDERATION_URL", "https://federated-map.ffmuc.net/api/federation/export", &errs)
+	c.FederationInclude = list(str("FEDERATION_INCLUDE", "", &errs))
+	c.FederationExclude = list(str("FEDERATION_EXCLUDE", "", &errs))
+	c.FirmwareSources = list(str("FIRMWARE_SOURCES", "", &errs))
+	c.LegacySource = str("LEGACY_SOURCE", "", &errs)
+	c.parseSources(str("SOURCES", "", &errs), &errs)
 	num(&c.MassOutageMin, "MASS_OUTAGE_MIN", 10)
 	num(&c.MaxNodes, "MAX_NODES_PER_SUBSCRIBER", 20)
 	num(&c.SMTPPort, "SMTP_PORT", 587)
@@ -188,8 +221,29 @@ func Load() (Config, error) {
 	if c.BaseURL == "" {
 		errs = append(errs, "BASE_URL is required")
 	}
-	if c.DataURL == "" {
-		errs = append(errs, "DATA_URL is required")
+	switch {
+	case c.DataURL != "" && (len(c.Sources) > 0 || c.Federation):
+		errs = append(errs, "DATA_URL excludes SOURCES and FEDERATION (use SOURCES for a single named source)")
+	case c.DataURL == "" && len(c.Sources) == 0 && !c.Federation:
+		errs = append(errs, "DATA_URL (or SOURCES, or FEDERATION) is required")
+	}
+	if c.Federation && !strings.HasPrefix(c.FederationURL, "https://") && !strings.HasPrefix(c.FederationURL, "http://") {
+		errs = append(errs, "FEDERATION_URL: http(s) URL expected")
+	}
+	if c.DataURL != "" {
+		for _, n := range []string{"FIRMWARE_SOURCES", "LEGACY_SOURCE"} {
+			if str(n, "", &errs) != "" {
+				errs = append(errs, n+" needs SOURCES or FEDERATION")
+			}
+		}
+	}
+	if c.LegacySource != "" && !sourceKeyRe.MatchString(c.LegacySource) {
+		errs = append(errs, "LEGACY_SOURCE: key of "+"[a-z0-9_-]{1,32} expected")
+	}
+	for _, k := range c.FirmwareSources {
+		if !sourceKeyRe.MatchString(k) {
+			errs = append(errs, "FIRMWARE_SOURCES: invalid key "+k)
+		}
 	}
 	if c.SMTPHost != "" && c.SMTPFrom == "" {
 		errs = append(errs, "SMTP_FROM is required with SMTP_HOST")
@@ -277,4 +331,56 @@ func loadImage(path string, ico bool) ([]byte, string, error) {
 		return nil, "", fmt.Errorf("content does not match %s", typ)
 	}
 	return b, typ, nil
+}
+
+// list splits a comma separated value, dropping empty entries.
+func list(v string) []string {
+	var out []string
+	for _, e := range strings.Split(v, ",") {
+		if e = strings.TrimSpace(e); e != "" {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// parseSources reads SOURCES ("key=url,...") and the SOURCE_<KEY>_NODE_URL
+// variables (for explicit and federation keys alike).
+func (c *Config) parseSources(v string, errs *[]string) {
+	seen := map[string]string{}
+	for _, e := range list(v) {
+		k, u, ok := strings.Cut(e, "=")
+		k, u = strings.TrimSpace(k), strings.TrimSpace(u)
+		switch {
+		case !ok || !sourceKeyRe.MatchString(k):
+			*errs = append(*errs, "SOURCES: entries of the form key=url with key [a-z0-9_-]{1,32} expected")
+			return
+		case !strings.HasPrefix(u, "https://") && !strings.HasPrefix(u, "http://"):
+			*errs = append(*errs, "SOURCES: http(s) URL expected for "+k)
+			return
+		}
+		if _, dup := seen[core.TemplateKey(k)]; dup {
+			*errs = append(*errs, "SOURCES: duplicate key "+k+" (keys differing only in - and _ clash in SOURCE_<KEY>_NODE_URL)")
+			return
+		}
+		seen[core.TemplateKey(k)] = k
+		c.Sources = append(c.Sources, SourceSpec{Key: k, URL: u})
+	}
+	c.SourceNodeURLs = map[string]string{}
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		m := nodeURLVarRe.FindStringSubmatch(name)
+		if m == nil {
+			continue
+		}
+		val := str("SOURCE_"+m[1]+"_NODE_URL", "", errs)
+		if val == "" {
+			continue
+		}
+		if !strings.Contains(val, "{id}") || (!strings.HasPrefix(val, "https://") && !strings.HasPrefix(val, "http://")) {
+			*errs = append(*errs, "SOURCE_"+m[1]+"_NODE_URL: http(s) URL containing {id} expected")
+			continue
+		}
+		c.SourceNodeURLs[m[1]] = val
+	}
 }

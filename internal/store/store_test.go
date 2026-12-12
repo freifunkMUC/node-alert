@@ -982,7 +982,7 @@ func TestMigrationFromV1(t *testing.T) {
 	}
 	// Roll the schema back to version 1 and reopen: the migration must apply cleanly.
 	for _, q := range []string{`DROP TABLE update_notices`, `ALTER TABLE subscribers DROP COLUMN notify_updates`,
-		`ALTER TABLE pending DROP COLUMN notify_updates`, `PRAGMA user_version = 1`} {
+		`ALTER TABLE pending DROP COLUMN notify_updates`, `ALTER TABLE node_state DROP COLUMN source`, `PRAGMA user_version = 1`} {
 		if _, err := s.db.Exec(q); err != nil {
 			t.Fatal(q, err)
 		}
@@ -994,5 +994,36 @@ func TestMigrationFromV1(t *testing.T) {
 	defer func() { _ = s.Close() }()
 	if _, err := s.UpdateNotices(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMigrationFromV2AddsSource(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	s, err := Open(path, testKeys(t, "k"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{`ALTER TABLE node_state DROP COLUMN source`, `PRAGMA user_version = 2`,
+		`INSERT INTO node_state (node_id, hostname, online) VALUES ('aa0000000001', 'old', 1)`} {
+		if _, err := s.db.Exec(q); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	_ = s.Close()
+	if s, err = Open(path, testKeys(t, "k")); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	states, err := s.NodeStates(ctx)
+	if err != nil || states["aa0000000001"].Source != "" || states["aa0000000001"].Hostname != "old" {
+		t.Fatalf("old row: %+v %v", states, err)
+	}
+	ns := states["aa0000000001"]
+	ns.Source = "ffa"
+	if err := s.PutNodeState(ctx, ns); err != nil {
+		t.Fatal(err)
+	}
+	if states, _ = s.NodeStates(ctx); states["aa0000000001"].Source != "ffa" {
+		t.Fatalf("source not stored: %+v", states)
 	}
 }
