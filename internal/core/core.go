@@ -127,7 +127,25 @@ type SourceInfo struct {
 	Name  string // display name, e.g. the community name; may be empty
 	Held  bool   // data unusable this cycle: node states must not change
 	Nodes int    // nodes the source contributed
+	// Reason is one of the Held* codes while Held.
+	Reason string
+	// Timestamp is the generation time of the source's data (its own clock);
+	// zero if it never delivered any.
+	Timestamp time.Time
 }
+
+// Reasons a source is held.
+const (
+	HeldFetchFailed = "fetch_failed"
+	HeldParseError  = "parse_error"
+	HeldStale       = "stale"
+	HeldFuture      = "future"
+	HeldRejected    = "rejected" // node count drop or id overlap too low
+	HeldCap         = "cap"      // node limits of the federation
+)
+
+// HeldReasons lists all Held* codes.
+var HeldReasons = []string{HeldFetchFailed, HeldParseError, HeldStale, HeldFuture, HeldRejected, HeldCap}
 
 // Multi reports whether the snapshot merges several named sources.
 func (s *Snapshot) Multi() bool { return s != nil && s.Sources != nil }

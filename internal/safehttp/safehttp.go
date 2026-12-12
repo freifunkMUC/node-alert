@@ -68,12 +68,24 @@ func Guard(network, address string) error {
 	return nil
 }
 
-// NewClient returns a client for untrusted URLs: public addresses only, no
-// proxy, at most MaxRedirects redirects (each hop is dialled through the guard).
+// GuardWeb is Guard that also allows only the ports 80 and 443.
+func GuardWeb(network, address string) error {
+	if err := Guard(network, address); err != nil {
+		return err
+	}
+	if ap, _ := netip.ParseAddrPort(address); ap.Port() != 80 && ap.Port() != 443 {
+		return errors.New("safehttp: port not allowed")
+	}
+	return nil
+}
+
+// NewClient returns a client for untrusted URLs: public addresses on ports 80
+// and 443 only, no proxy, at most MaxRedirects redirects (each hop is dialled
+// through the guard) and no https to http downgrade.
 func NewClient(timeout time.Duration) *http.Client {
 	d := &net.Dialer{
 		Timeout: timeout,
-		Control: func(network, address string, _ syscall.RawConn) error { return Guard(network, address) },
+		Control: func(network, address string, _ syscall.RawConn) error { return GuardWeb(network, address) },
 	}
 	return &http.Client{
 		Timeout: timeout,
@@ -84,9 +96,12 @@ func NewClient(timeout time.Duration) *http.Client {
 			ResponseHeaderTimeout: timeout,
 			DisableKeepAlives:     true,
 		},
-		CheckRedirect: func(_ *http.Request, via []*http.Request) error {
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) > MaxRedirects {
 				return errors.New("too many redirects")
+			}
+			if via[len(via)-1].URL.Scheme == "https" && req.URL.Scheme != "https" {
+				return errors.New("redirect from https to http")
 			}
 			return nil
 		},

@@ -1,10 +1,15 @@
 package monitor
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/freifunkMUC/node-alert/internal/core"
+	"github.com/freifunkMUC/node-alert/internal/opsmetrics"
 )
 
 func mnode(id, src string, lastSeen time.Time) core.Node {
@@ -124,3 +129,42 @@ func TestMultiFirmwareOnlyForListedSources(t *testing.T) {
 		t.Errorf("update notices a=%d b=%d", e.s.count(core.EventUpdate, "aa0000000001"), e.s.count(core.EventUpdate, "bb0000000001"))
 	}
 }
+
+func TestMultiNoHealthySourceIsStaleAndDataAgeIsSourceTime(t *testing.T) {
+	e := newEnv()
+	reg := opsmetrics.New()
+	e.m.cfg.Metrics = reg
+	scrape := func() string {
+		rec := httptest.NewRecorder()
+		reg.Handler(e.st).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		return rec.Body.String()
+	}
+	srcTs := t0.Add(-3 * time.Minute)
+	s := msnap(t0, nil, mnode("aa0000000001", "a", t0), mnode("bb0000000001", "b", t0))
+	for k, si := range s.Sources {
+		si.Timestamp = srcTs
+		s.Sources[k] = si
+	}
+	e.cycle(t, s)
+	b := scrape()
+	if !strings.Contains(b, "node_alert_data_timestamp_seconds "+strconvF(srcTs)) {
+		t.Errorf("data timestamp must be the source's, not the fetch time:\n%s", b)
+	}
+	s = msnap(t0.Add(time.Minute), map[string]bool{"a": true, "b": true}, mnode("aa0000000001", "a", t0), mnode("bb0000000001", "b", t0))
+	for k, si := range s.Sources {
+		si.Reason = core.HeldStale
+		s.Sources[k] = si
+	}
+	e.cycle(t, s)
+	b = scrape()
+	for _, want := range []string{`node_alert_cycles_total{result="stale"} 1`, `node_alert_held_sources{reason="stale"} 2`, `node_alert_sources{state="healthy"} 0`} {
+		if !strings.Contains(b, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	if !strings.Contains(b, "node_alert_data_timestamp_seconds "+strconvF(srcTs)) {
+		t.Error("data timestamp must stay at the last healthy time")
+	}
+}
+
+func strconvF(t time.Time) string { return strconv.FormatFloat(float64(t.UnixNano())/1e9, 'g', -1, 64) }

@@ -39,14 +39,26 @@ func cleanMAC(s string) string {
 type Fetcher struct {
 	url    string
 	client *http.Client
+	limit  int64 // body limit, default maxBody
 }
+
+// statusError is a non-200 response.
+type statusError struct{ code int }
+
+func (e *statusError) Error() string { return fmt.Sprintf("source: unexpected status %d", e.code) }
+
+// parseError is a response that could not be parsed or was rejected as implausible.
+type parseError struct{ err error }
+
+func (e *parseError) Error() string { return e.err.Error() }
+func (e *parseError) Unwrap() error { return e.err }
 
 // New returns a Fetcher; a nil client means http.DefaultClient.
 func New(url string, client *http.Client) *Fetcher {
 	if client == nil {
 		client = http.DefaultClient
 	}
-	return &Fetcher{url: url, client: client}
+	return &Fetcher{url: url, client: client, limit: maxBody}
 }
 
 type rawNode struct {
@@ -140,11 +152,11 @@ func (f *Fetcher) get(ctx context.Context, v validators) (snap core.Snapshot, nv
 		return core.Snapshot{}, v, true, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return core.Snapshot{}, v, false, fmt.Errorf("source: unexpected status %d", resp.StatusCode)
+		return core.Snapshot{}, v, false, &statusError{resp.StatusCode}
 	}
-	snap, err = parse(io.LimitReader(resp.Body, maxBody))
+	snap, err = parse(io.LimitReader(resp.Body, f.limit))
 	if err != nil {
-		return core.Snapshot{}, v, false, err
+		return core.Snapshot{}, v, false, &parseError{err}
 	}
 	return snap, validators{resp.Header.Get("ETag"), resp.Header.Get("Last-Modified")}, false, nil
 }
@@ -283,6 +295,30 @@ func knownLinks(doc rawDoc, nodes map[string]core.Node) []core.Link {
 	return links
 }
 
+// minNodelistCheck is the node count from which a nodelist with too many
+// unusable statuses (more than 20%) is rejected as a whole.
+const minNodelistCheck = 10
+
+// onlineValue reads status.online as bool, "true"/"false" (any case) or 1/0.
+func onlineValue(v any) (online, ok bool) {
+	switch x := v.(type) {
+	case bool:
+		return x, true
+	case string:
+		switch strings.ToLower(strings.TrimSpace(x)) {
+		case "true":
+			return true, true
+		case "false":
+			return false, true
+		}
+	case float64:
+		if x == 1 || x == 0 {
+			return x == 1, true
+		}
+	}
+	return false, false
+}
+
 // offlineLastSeen is how long before updated_at a nodelist node without
 // lastcontact is placed, so that it counts as clearly offline.
 const offlineLastSeen = 30 * 24 * time.Hour
@@ -295,7 +331,7 @@ func parseNodelist(doc rawDoc) (core.Snapshot, error) {
 		return core.Snapshot{}, fmt.Errorf("source: bad updated_at: %w", err)
 	}
 	snap := core.Snapshot{Timestamp: ts, Nodes: make(map[string]core.Node, len(doc.Nodes))}
-	skipped := 0
+	skipped, unusable := 0, 0
 	for _, n := range doc.Nodes {
 		raw, _ := n.ID.(string)
 		id := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(raw), ":", ""))
@@ -303,20 +339,27 @@ func parseNodelist(doc rawDoc) (core.Snapshot, error) {
 			skipped++
 			continue
 		}
-		online, lastcontact := false, ""
+		var online, hasOnline bool
+		var lastcontact string
 		if n.Status != nil {
-			online, _ = n.Status.Online.(bool)
+			online, hasOnline = onlineValue(n.Status.Online)
 			lastcontact, _ = n.Status.Lastcontact.(string)
 		}
 		seen, err := parseTime(lastcontact)
 		switch {
 		case err == nil:
+		case !hasOnline:
+			unusable++ // neither a usable status nor a time: unknown, not offline
+			continue
 		case online:
 			seen = ts
 		default:
 			seen = ts.Add(-offlineLastSeen)
 		}
 		snap.Nodes[id] = core.Node{ID: id, Hostname: core.CleanHostname(n.Name), LastSeen: seen}
+	}
+	if len(doc.Nodes) >= minNodelistCheck && 5*unusable > len(doc.Nodes) {
+		return core.Snapshot{}, fmt.Errorf("source: nodelist: %d of %d nodes have no usable status", unusable, len(doc.Nodes))
 	}
 	slog.Debug("source: parsed nodelist", "nodes", len(snap.Nodes), "skipped", skipped)
 	return snap, nil

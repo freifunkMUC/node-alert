@@ -290,3 +290,166 @@ func TestNoSources(t *testing.T) {
 		t.Error("want error without sources")
 	}
 }
+
+type logBuf struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *logBuf) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *logBuf) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+func TestMultiIDSpaceGuardAndURLChangeCarryOver(t *testing.T) {
+	now := tT
+	a, b := &feed{list: true}, &feed{}
+	a.set(tT, idsAt(0, 20, tT))
+	b.set(tT, idsAt(100, 20, tT)) // other id space (e.g. nodelist to meshviewer ids)
+	sa, sb := httptest.NewServer(a), httptest.NewServer(b)
+	defer sa.Close()
+	defer sb.Close()
+	url := sa.URL + "/a"
+	dir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"fed":{"name":"F","nodeMaps":[{"technicalType":"nodelist","url":%q}]}}`, url)
+	}))
+	defer dir.Close()
+	logs := &logBuf{}
+	d := &federation.Directory{URL: dir.URL, Client: http.DefaultClient, Refresh: time.Minute, Now: func() time.Time { return now }}
+	m := NewMulti(MultiConfig{Directory: d, SafeClient: http.DefaultClient, StaleAfter: time.Hour,
+		Now: func() time.Time { return now }, Log: slog.New(slog.NewTextHandler(logs, nil))})
+	if snap, _ := m.Fetch(context.Background()); snap.Sources["fed"].Held || len(snap.Nodes) != 20 {
+		t.Fatalf("%+v", snap.Sources)
+	}
+	url = sb.URL + "/b" // the directory moves the key to another URL
+	now = now.Add(2 * time.Minute)
+	b.set(now, idsAt(100, 20, now))
+	for i := range maxDropRejects {
+		snap, _ := m.Fetch(context.Background())
+		if !snap.Sources["fed"].Held || snap.Sources["fed"].Reason != "rejected" {
+			t.Fatalf("round %d: ids of another space must stay held: %+v", i, snap.Sources["fed"])
+		}
+	}
+	if snap, _ := m.Fetch(context.Background()); snap.Sources["fed"].Held {
+		t.Error("accepted after repeated rejection")
+	}
+	out := logs.String()
+	if !strings.Contains(out, "source held") || !strings.Contains(out, "reason=rejected") || strings.Contains(out, "http://") {
+		t.Errorf("transition log: %s", out)
+	}
+}
+
+func TestMultiHeldReasonsLoggedOnce(t *testing.T) {
+	now := tT
+	a, b := &feed{}, &feed{status: 503}
+	a.set(tT.Add(-time.Hour), ids(2, tT))
+	sa, sb := serveFeed(t, a), serveFeed(t, b)
+	sa.Key, sb.Key = "stale", "down"
+	logs := &logBuf{}
+	m := NewMulti(MultiConfig{Static: []Spec{sa, sb}, StaleAfter: time.Minute, Now: func() time.Time { return now }, Log: slog.New(slog.NewTextHandler(logs, nil))})
+	for range 3 {
+		snap, _ := m.Fetch(context.Background())
+		if snap.Sources["stale"].Reason != "stale" || snap.Sources["down"].Reason != "fetch_failed" {
+			t.Fatalf("%+v", snap.Sources)
+		}
+	}
+	out := logs.String()
+	if strings.Count(out, "source held") != 2 || !strings.Contains(out, "reason=stale") || !strings.Contains(out, "unexpected status 503") {
+		t.Errorf("logs: %s", out)
+	}
+	b.mu.Lock()
+	b.status = 0
+	b.mu.Unlock()
+	b.set(tT, ids(1, tT))
+	_, _ = m.Fetch(context.Background())
+	if !strings.Contains(logs.String(), "level=INFO msg=\"source healthy\" source=down") {
+		t.Errorf("healthy must be INFO: %s", logs.String())
+	}
+}
+
+func TestMultiStickyWinnerAndClamp(t *testing.T) {
+	now := tT
+	a, b := &feed{}, &feed{}
+	a.set(tT, map[string]time.Time{"aa0000000001": tT.Add(-5 * time.Minute)})
+	b.set(tT, map[string]time.Time{"aa0000000001": tT.Add(-2 * time.Minute)})
+	sa, sb := serveFeed(t, a), serveFeed(t, b)
+	sa.Key, sb.Key = "a", "b"
+	m := newMulti(&now, sa, sb)
+	snap, _ := m.Fetch(context.Background())
+	if snap.Nodes["aa0000000001"].Source != "b" {
+		t.Fatal("newest wins first")
+	}
+	// a becomes fresher, but b is the sticky winner while healthy.
+	a.set(tT, map[string]time.Time{"aa0000000001": tT})
+	snap, _ = m.Fetch(context.Background())
+	if snap.Nodes["aa0000000001"].Source != "b" {
+		t.Error("winner must stay sticky")
+	}
+	// If b no longer has the node, a takes over.
+	b.set(tT, ids(0, tT))
+	snap, _ = m.Fetch(context.Background())
+	if snap.Nodes["aa0000000001"].Source != "a" {
+		t.Error("takeover when the winner lost the node")
+	}
+	// LastSeen in the future of its source is clamped to the source timestamp.
+	a.set(tT, map[string]time.Time{"aa0000000001": tT.Add(time.Hour)})
+	snap, _ = m.Fetch(context.Background())
+	if n := snap.Nodes["aa0000000001"]; n.LastSeen.After(snap.Timestamp) {
+		t.Errorf("future LastSeen: %v", n.LastSeen)
+	}
+}
+
+func TestMultiFederationConcurrencyAndBodyLimit(t *testing.T) {
+	now := tT
+	var cur, hi atomic.Int32
+	h := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := cur.Add(1)
+		for {
+			o := hi.Load()
+			if n <= o || hi.CompareAndSwap(o, n) {
+				break
+			}
+		}
+		time.Sleep(30 * time.Millisecond)
+		cur.Add(-1)
+		_, _ = fmt.Fprintf(w, `{"timestamp":%q,"nodes":[]}`, tT.Format(time.RFC3339))
+	})
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	var body strings.Builder
+	body.WriteString("{")
+	for i := range 12 {
+		if i > 0 {
+			body.WriteString(",")
+		}
+		fmt.Fprintf(&body, `"c%d":{"name":"C","nodeMaps":[{"technicalType":"nodelist","url":"%s/%d"}]}`, i, srv.URL, i)
+	}
+	body.WriteString("}")
+	dir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, body.String()) }))
+	defer dir.Close()
+	m := NewMulti(MultiConfig{
+		Directory:  &federation.Directory{URL: dir.URL, Client: http.DefaultClient, Refresh: time.Hour, Now: func() time.Time { return now }},
+		SafeClient: http.DefaultClient, StaleAfter: time.Hour, Now: func() time.Time { return now }, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if _, err := m.Fetch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if hi.Load() > maxFederationConcurrent || hi.Load() < 2 {
+		t.Errorf("concurrent federation fetches = %d, want 2..%d", hi.Load(), maxFederationConcurrent)
+	}
+	for k, st := range m.states {
+		if st.f.limit != maxBodyFederation {
+			t.Errorf("%s: body limit %d", k, st.f.limit)
+		}
+	}
+	if New("https://x", nil).limit != maxBody {
+		t.Error("explicit sources keep the 64 MiB limit")
+	}
+}

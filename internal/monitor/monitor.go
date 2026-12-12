@@ -123,19 +123,38 @@ func (m *Monitor) Cycle(ctx context.Context, now time.Time) error {
 		m.log.Error("fetch failed", "err", err)
 		return err
 	}
-	m.cfg.Metrics.Data(snap.Timestamp, len(snap.Nodes))
 	T := snap.Timestamp
 	multi := snap.Multi()
+	if !multi {
+		m.cfg.Metrics.Data(snap.Timestamp, len(snap.Nodes))
+	}
 	if multi {
 		// Staleness and count drops are judged per source (source.Multi); the
 		// nodes of unhealthy sources are held below.
 		healthy := 0
+		var newest time.Time
+		held := map[string]int{}
 		for _, si := range snap.Sources {
-			if !si.Held {
-				healthy++
+			if si.Held {
+				held[si.Reason]++
+				continue
+			}
+			healthy++
+			if si.Timestamp.After(newest) {
+				newest = si.Timestamp
 			}
 		}
-		m.cfg.Metrics.SourceHealth(len(snap.Sources), healthy)
+		m.cfg.Metrics.SourceHealth(len(snap.Sources), healthy, held)
+		if healthy > 0 {
+			// the data age is that of the freshest healthy source, not the fetch time
+			m.cfg.Metrics.Data(newest, len(snap.Nodes))
+		}
+		if len(snap.Sources) > 0 && healthy == 0 {
+			m.latest.Store(&snap)
+			result = opsmetrics.CycleStale
+			m.log.Warn("no healthy source, skipping cycle", "sources", len(snap.Sources))
+			return nil
+		}
 	} else {
 		age := now.Sub(T)
 		if age > m.cfg.StaleAfter {

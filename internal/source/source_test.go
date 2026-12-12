@@ -2,6 +2,7 @@ package source
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -252,5 +253,44 @@ func TestParseNodelist(t *testing.T) {
 	}
 	if s.Nodes["aabbccddee01"].Hostname != "on" {
 		t.Error("hostname")
+	}
+}
+
+func TestNodelistOnlineVariants(t *testing.T) {
+	doc := `{"updated_at":"2026-12-12T12:00:00Z","nodes":[
+	{"id":"aabbccddee01","name":"a","status":{"online":"TRUE"}},
+	{"id":"aabbccddee02","name":"b","status":{"online":"false"}},
+	{"id":"aabbccddee03","name":"c","status":{"online":1}},
+	{"id":"aabbccddee04","name":"d","status":{"online":0}},
+	{"id":"aabbccddee05","name":"unknown"},
+	{"id":"aabbccddee06","name":"weird","status":{"online":"maybe"}},
+	{"id":"aabbccddee07","name":"weird-but-seen","status":{"online":"maybe","lastcontact":"2026-12-12T11:00:00Z"}}]}`
+	s, err := parse(strings.NewReader(doc))
+	if err != nil {
+		t.Fatal(err) // 2 of 7 unusable would be rejected only from 10 nodes on
+	}
+	ts := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	if len(s.Nodes) != 5 || !s.Nodes["aabbccddee01"].LastSeen.Equal(ts) || !s.Nodes["aabbccddee02"].LastSeen.Equal(ts.Add(-offlineLastSeen)) ||
+		!s.Nodes["aabbccddee03"].LastSeen.Equal(ts) || !s.Nodes["aabbccddee04"].LastSeen.Equal(ts.Add(-offlineLastSeen)) {
+		t.Fatalf("nodes: %+v", s.Nodes)
+	}
+	if _, ok := s.Nodes["aabbccddee05"]; ok {
+		t.Error("node without status must be skipped, not counted offline")
+	}
+	var b strings.Builder
+	b.WriteString(`{"updated_at":"2026-12-12T12:00:00Z","nodes":[`)
+	for i := range 12 {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		if i < 3 { // 25% unusable
+			fmt.Fprintf(&b, `{"id":"aabbccddee%02x","name":"x"}`, i)
+		} else {
+			fmt.Fprintf(&b, `{"id":"aabbccddee%02x","name":"x","status":{"online":true}}`, i)
+		}
+	}
+	b.WriteString(`]}`)
+	if _, err := parse(strings.NewReader(b.String())); err == nil {
+		t.Error("a nodelist with more than 20% unusable statuses must be rejected")
 	}
 }

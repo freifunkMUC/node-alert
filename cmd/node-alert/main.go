@@ -86,6 +86,8 @@ func run(log *slog.Logger) error {
 	}
 	defer func() { _ = st.Close() }()
 
+	warnLegacy(ctx, cfg, st, log)
+
 	texts := core.Texts{Site: cfg.SiteName, Loc: loc, VerifyTTL: cfg.VerifyTTL, HelpURL: cfg.FirmwareHelpURL,
 		URLs: core.URLs{Base: cfg.BaseURL, NodeTemplate: cfg.NodeURL, SourceTemplates: cfg.SourceNodeURLs}}
 	senders := map[core.Channel]core.Sender{}
@@ -239,4 +241,25 @@ func newFetcher(cfg config.Config, log *slog.Logger) monitor.Fetcher {
 		}
 	}
 	return source.NewMulti(mc)
+}
+
+// warnLegacy warns when several sources are configured without LEGACY_SOURCE
+// while stored node states have no source: those nodes stay held while missing.
+func warnLegacy(ctx context.Context, cfg config.Config, st core.Store, log *slog.Logger) {
+	if cfg.DataURL != "" || cfg.LegacySource != "" {
+		return
+	}
+	states, err := st.NodeStates(ctx)
+	if err != nil {
+		return
+	}
+	n := 0
+	for _, s := range states {
+		if s.Source == "" {
+			n++
+		}
+	}
+	if n > 0 {
+		log.Warn("stored node states without a source: set LEGACY_SOURCE to the key of the former DATA_URL source, or they are held while missing from the data", "nodes", n)
+	}
 }
