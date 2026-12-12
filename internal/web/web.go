@@ -1130,6 +1130,8 @@ func (s *server) recoverPost(w http.ResponseWriter, r *http.Request) {
 	s.msg(w, r, 200, "Verwalten-Link", "Falls für diese Adresse Benachrichtigungen bestehen, haben wir dir den Verwalten-Link geschickt.")
 }
 
+// recoverSend consumes the address limit before the lookup so the limiter
+// reveals nothing; a shutdown may cut an in-flight send, which is acceptable.
 func (s *server) recoverSend(ch core.Channel, sender core.Sender, addr string) {
 	ctx, cancel := context.WithTimeout(context.Background(), sendTimeout)
 	defer cancel()
