@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/freifunkMUC/node-alert/internal/core"
+	"github.com/freifunkMUC/node-alert/internal/safehttp"
 )
 
 const (
@@ -75,8 +76,8 @@ func newSender(cfg Config, log *slog.Logger, ntfy bool) *Sender {
 	d := &net.Dialer{Timeout: cfg.Timeout}
 	snd := &Sender{cfg: cfg}
 	if !cfg.AllowPrivate {
-		d.Control = func(network, address string, c syscall.RawConn) error {
-			if err := guard(network, address, c); err != nil {
+		d.Control = func(network, address string, _ syscall.RawConn) error {
+			if err := safehttp.Guard(network, address); err != nil {
 				return err
 			}
 			// also covers URLs stored before the port rule existed
@@ -113,19 +114,6 @@ func (s *Sender) Channel() core.Channel {
 	return core.ChannelWebhook
 }
 
-// guard runs after DNS resolution on the address actually dialled, so it also
-// defeats DNS rebinding.
-func guard(network, address string, _ syscall.RawConn) error {
-	if network != "tcp4" && network != "tcp6" && network != "tcp" {
-		return errors.New("webhook: network not allowed")
-	}
-	ap, err := netip.ParseAddrPort(address)
-	if err != nil || !isPublic(ap.Addr()) {
-		return errors.New("webhook: target address not allowed")
-	}
-	return nil
-}
-
 // portAllowed reports whether the URL port (empty = scheme default) may be contacted.
 func (s *Sender) portAllowed(scheme, port string) bool {
 	n := 443
@@ -141,45 +129,8 @@ func (s *Sender) portAllowed(scheme, port string) bool {
 	return n == 443 || (n == 80 && s.cfg.AllowHTTP) || slices.Contains(s.cfg.ExtraPorts, n)
 }
 
-var blocked = mustPrefixes(
-	// IPv4
-	"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
-	"172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16", "198.18.0.0/15",
-	"198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
-	// IPv6
-	"::/96", "2001::/32", "2001:db8::/32", "64:ff9b::/96", "64:ff9b:1::/48", "2002::/16", "100::/64",
-)
-
-var globalV6 = netip.MustParsePrefix("2000::/3")
-
-func mustPrefixes(ss ...string) []netip.Prefix {
-	out := make([]netip.Prefix, len(ss))
-	for i, s := range ss {
-		out[i] = netip.MustParsePrefix(s)
-	}
-	return out
-}
-
 // isPublic reports whether ip is a public unicast address.
-func isPublic(ip netip.Addr) bool {
-	if !ip.IsValid() || ip.Zone() != "" {
-		return false
-	}
-	ip = ip.Unmap()
-	if ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() || ip.IsMulticast() {
-		return false
-	}
-	if ip.Is6() && !globalV6.Contains(ip) {
-		return false
-	}
-	for _, p := range blocked {
-		if p.Contains(ip) {
-			return false
-		}
-	}
-	return true
-}
+func isPublic(ip netip.Addr) bool { return safehttp.IsPublic(ip) }
 
 func invalid(msg string) error { return fmt.Errorf("%w: %s", core.ErrInvalidAddress, msg) }
 

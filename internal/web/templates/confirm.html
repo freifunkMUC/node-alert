@@ -1,6 +1,6 @@
 {{define "content"}}<div class="card shadow-sm"><div class="card-body">
 <h1 class="h3">Benachrichtigung bestätigen</h1>
 <p class="text-body-secondary">Du wirst benachrichtigt, wenn diese Knoten offline gehen.</p>
-<ul class="list-group mb-3">{{range .D.Nodes}}<li class="list-group-item d-flex justify-content-between align-items-center gap-2">{{.Hostname}} <code>{{.ID}}</code></li>{{end}}</ul>
+<ul class="list-group mb-3">{{range .D.Nodes}}<li class="list-group-item d-flex justify-content-between align-items-center gap-2">{{.Hostname}}{{if .Community}} <span class="badge text-bg-light border">{{.Community}}</span>{{end}} <code>{{.ID}}</code></li>{{end}}</ul>
 <form method="post" action="/confirm/{{.D.Token}}"><button type="submit" class="btn btn-primary">Bestätigen</button></form>
 </div></div>{{end}}

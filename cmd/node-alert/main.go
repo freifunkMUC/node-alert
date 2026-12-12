@@ -16,6 +16,7 @@ import (
 
 	"github.com/freifunkMUC/node-alert/internal/config"
 	"github.com/freifunkMUC/node-alert/internal/core"
+	"github.com/freifunkMUC/node-alert/internal/federation"
 	"github.com/freifunkMUC/node-alert/internal/firmware"
 	"github.com/freifunkMUC/node-alert/internal/monitor"
 	"github.com/freifunkMUC/node-alert/internal/notify/email"
@@ -23,6 +24,7 @@ import (
 	"github.com/freifunkMUC/node-alert/internal/notify/telegram"
 	"github.com/freifunkMUC/node-alert/internal/notify/webhook"
 	"github.com/freifunkMUC/node-alert/internal/opsmetrics"
+	"github.com/freifunkMUC/node-alert/internal/safehttp"
 	"github.com/freifunkMUC/node-alert/internal/source"
 	"github.com/freifunkMUC/node-alert/internal/store"
 	"github.com/freifunkMUC/node-alert/internal/web"
@@ -85,7 +87,7 @@ func run(log *slog.Logger) error {
 	defer func() { _ = st.Close() }()
 
 	texts := core.Texts{Site: cfg.SiteName, Loc: loc, VerifyTTL: cfg.VerifyTTL, HelpURL: cfg.FirmwareHelpURL,
-		URLs: core.URLs{Base: cfg.BaseURL, NodeTemplate: cfg.NodeURL}}
+		URLs: core.URLs{Base: cfg.BaseURL, NodeTemplate: cfg.NodeURL, SourceTemplates: cfg.SourceNodeURLs}}
 	senders := map[core.Channel]core.Sender{}
 	var bot *telegram.Bot
 	if cfg.SMTPHost != "" {
@@ -147,12 +149,13 @@ func run(log *slog.Logger) error {
 		MassOutageWindow: cfg.MassOutageWindow, MassOutageMin: cfg.MassOutageMin,
 		MassOutageRatio: cfg.MassOutageRatio, Metrics: metrics,
 		Updates: updates, UpdateOutdatedAfter: cfg.FirmwareOutdatedAfter,
-	}, st, source.New(cfg.DataURL, &http.Client{Timeout: time.Minute}), senders, texts, log)
+		FirmwareSources: cfg.FirmwareSources, LegacySource: cfg.LegacySource,
+	}, st, newFetcher(cfg, log), senders, texts, log)
 
 	handler := web.New(web.Config{
 		SiteName: cfg.SiteName, PrivacyURL: cfg.PrivacyURL, ImprintURL: cfg.ImprintURL,
 		MaxNodes: cfg.MaxNodes, VerifyTTL: cfg.VerifyTTL, OfflineAfter: cfg.OfflineAfter,
-		TrustProxy: cfg.TrustProxy, Logo: cfg.Logo, LogoType: cfg.LogoType, Favicon: cfg.Favicon, FaviconType: cfg.FaviconType, Updates: updates,
+		MultiSource: cfg.DataURL == "", TrustProxy: cfg.TrustProxy, Logo: cfg.Logo, LogoType: cfg.LogoType, Favicon: cfg.Favicon, FaviconType: cfg.FaviconType, Updates: updates,
 	}, st, senders, mon, texts, log)
 
 	srv := &http.Server{
@@ -212,4 +215,28 @@ func run(log *slog.Logger) error {
 	bg.Wait() // a running cycle finishes its sends first
 	log.Info("stopped")
 	return err
+}
+
+// newFetcher is a single Fetcher for DATA_URL, otherwise a Multi over SOURCES
+// and the federation directory (fetched through the SSRF-guarded client).
+func newFetcher(cfg config.Config, log *slog.Logger) monitor.Fetcher {
+	trusted := &http.Client{Timeout: time.Minute}
+	if cfg.DataURL != "" {
+		return source.New(cfg.DataURL, trusted)
+	}
+	mc := source.MultiConfig{Client: trusted, StaleAfter: cfg.StaleAfter, Log: log}
+	for _, s := range cfg.Sources {
+		mc.Static = append(mc.Static, source.Spec{Key: s.Key, URL: s.URL})
+	}
+	if cfg.Federation {
+		safe := safehttp.NewClient(time.Minute)
+		mc.SafeClient = safe
+		mc.FederationInterval = cfg.FederationInterval
+		mc.MaxNodesPerSource, mc.MaxNodesFederation = cfg.FederationMaxNodesPerSource, cfg.FederationMaxNodes
+		mc.Directory = &federation.Directory{
+			URL: cfg.FederationURL, Client: safe, Refresh: cfg.FederationRefresh,
+			Include: cfg.FederationInclude, Exclude: cfg.FederationExclude, Log: log,
+		}
+	}
+	return source.NewMulti(mc)
 }

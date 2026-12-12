@@ -11,6 +11,13 @@ import (
 type URLs struct {
 	Base         string // public base URL without trailing slash
 	NodeTemplate string // optional map link, "{id}" is replaced by the node id
+	// SourceTemplates overrides NodeTemplate per source, keyed by TemplateKey.
+	SourceTemplates map[string]string
+}
+
+// TemplateKey maps a source key to the name used in SOURCE_<KEY>_NODE_URL.
+func TemplateKey(source string) string {
+	return strings.ToUpper(strings.ReplaceAll(source, "-", "_"))
 }
 
 func (u URLs) Confirm(token string) string     { return u.Base + "/confirm/" + token }
@@ -18,11 +25,18 @@ func (u URLs) Manage(token string) string      { return u.Base + "/manage/" + to
 func (u URLs) Unsubscribe(token string) string { return u.Base + "/unsubscribe/" + token }
 
 // Node returns the map link for a node, or "" without a template.
-func (u URLs) Node(id string) string {
-	if u.NodeTemplate == "" {
+func (u URLs) Node(id string) string { return u.NodeFor("", id) }
+
+// NodeFor is Node with the template of the given source, if it has one.
+func (u URLs) NodeFor(source, id string) string {
+	t := u.NodeTemplate
+	if v, ok := u.SourceTemplates[TemplateKey(source)]; ok && source != "" {
+		t = v
+	}
+	if t == "" {
 		return ""
 	}
-	return strings.ReplaceAll(u.NodeTemplate, "{id}", id)
+	return strings.ReplaceAll(t, "{id}", id)
 }
 
 // Texts renders all user-facing messages (German).
@@ -46,10 +60,18 @@ func (t Texts) ts(x time.Time) string {
 
 func label(n Node) string {
 	h := CleanHostname(n.Hostname)
-	if h == "" || h == n.ID {
-		return n.ID
+	l := n.ID
+	if h != "" && h != n.ID {
+		l = fmt.Sprintf("%s (%s)", h, n.ID)
 	}
-	return fmt.Sprintf("%s (%s)", h, n.ID)
+	if n.Source != "" {
+		c := n.Community
+		if c == "" {
+			c = n.Source
+		}
+		l += " [" + c + "]"
+	}
+	return l
 }
 
 // CleanHostname makes an operator-chosen hostname safe to put into messages:
@@ -79,7 +101,7 @@ func (t Texts) footer(manageToken string) string {
 }
 
 func (t Texts) nodeLink(n Node) string {
-	if l := t.URLs.Node(n.ID); l != "" {
+	if l := t.URLs.NodeFor(n.Source, n.ID); l != "" {
 		return "\nKarte: " + l
 	}
 	return ""

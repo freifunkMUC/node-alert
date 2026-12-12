@@ -225,3 +225,32 @@ func TestUntrustedData(t *testing.T) {
 		t.Errorf("links = %+v", snap.Links)
 	}
 }
+
+func TestParseNodelist(t *testing.T) {
+	doc := `{"version":"1.0.0","updated_at":"2026-12-12T12:00:00Z","nodes":[
+	{"id":"AA:BB:CC:DD:EE:01","name":"on","status":{"online":true,"lastcontact":"2026-12-12T11:59:00Z"}},
+	{"id":"aabbccddee02","name":"on-nolc","status":{"online":true}},
+	{"id":"aabbccddee03","name":"off-nolc","status":{"online":false}},
+	{"id":"aabbccddee04","name":"off","status":{"online":false,"lastcontact":"2026-12-11T10:00:00Z"}},
+	{"id":"not-hex","name":"skip","status":{"online":true}},
+	{"id":12345,"name":"skip2"}]}`
+	s, err := parse(strings.NewReader(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	if !s.Timestamp.Equal(ts) || len(s.Nodes) != 4 || len(s.Mesh) > 0 || s.Links != nil {
+		t.Fatalf("snapshot %+v", s)
+	}
+	for id, want := range map[string]time.Time{
+		"aabbccddee01": ts.Add(-time.Minute), "aabbccddee02": ts, "aabbccddee03": ts.Add(-offlineLastSeen),
+		"aabbccddee04": time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC),
+	} {
+		if n, ok := s.Nodes[id]; !ok || !n.LastSeen.Equal(want) || n.Stats != nil {
+			t.Errorf("%s: %+v", id, n)
+		}
+	}
+	if s.Nodes["aabbccddee01"].Hostname != "on" {
+		t.Error("hostname")
+	}
+}

@@ -19,7 +19,15 @@ Everything is read from environment variables. `<NAME>_FILE` reads the value fro
 | Variable | Default | |
 |---|---|---|
 | `BASE_URL` | – | public URL, required |
-| `DATA_URL` | – | `meshviewer.json` URL, required |
+| `DATA_URL` | – | `meshviewer.json` URL; one of `DATA_URL`, `SOURCES`, `FEDERATION` is required, `DATA_URL` excludes the other two |
+| `SOURCES` | – | several communities: `key=url,key=url` (meshviewer.json or nodelist.json), keys `[a-z0-9_-]{1,32}`, see [Several communities](#several-communities) |
+| `SOURCE_<KEY>_NODE_URL` | `NODE_URL` | map link of one source, `{id}`; `<KEY>` is the key upper-cased with `-` as `_` |
+| `FEDERATION`, `FEDERATION_URL` | `false`, `https://api.freifunk.net/data/ffSummarizedDir.json` | discover communities from the Freifunk directory |
+| `FEDERATION_INCLUDE`, `FEDERATION_EXCLUDE` | – | comma-separated community keys to keep or drop |
+| `FEDERATION_REFRESH`, `FEDERATION_INTERVAL` | `6h`, `5m` | directory refresh; fetch pace of federation sources (the monitor still runs every `POLL_INTERVAL`) |
+| `FEDERATION_MAX_NODES`, `FEDERATION_MAX_NODES_PER_SOURCE` | `200000`, `20000` | caps for federation data; sources beyond them are held |
+| `FIRMWARE_SOURCES` | – | source keys whose nodes get firmware notices (several communities only) |
+| `LEGACY_SOURCE` | – | source key assumed for node states stored before switching to several sources |
 | `DATA_KEY` | – | base64 key (≥32 bytes, `openssl rand -base64 32`) for encryption at rest, required; keep a copy in your password manager, without it the data is lost |
 | `DB_PATH` | `/data/node-alert.sqlite3` | SQLite database |
 | `SITE_NAME` | `Freifunk` | used in messages and pages |
@@ -30,7 +38,7 @@ Everything is read from environment variables. `<NAME>_FILE` reads the value fro
 | `TZ_NAME` | `Europe/Berlin` | time zone in messages |
 | `POLL_INTERVAL` | `1m` | |
 | `OFFLINE_AFTER` | `15m` | |
-| `STALE_AFTER` | `10m` | |
+| `STALE_AFTER` | `10m` | data older than this is not evaluated (per source with several communities) |
 | `MASS_OUTAGE_MIN`, `MASS_OUTAGE_RATIO`, `MASS_OUTAGE_WINDOW` | `10`, `0.2`, `10m` | suppress alerts when ≥ min and ≥ ratio of a domain's nodes went offline within the window |
 | `MAX_NODES_PER_SUBSCRIBER` | `20` | |
 | `METRICS_LISTEN` | – | address of the internal metrics listener, e.g. `127.0.0.1:9090`; disabled when empty, see [Operational metrics](#operational-metrics) |
@@ -46,6 +54,26 @@ Everything is read from environment variables. `<NAME>_FILE` reads the value fro
 | `NTFY` | `true` | ntfy channel; shares the webhook network guard and `WEBHOOK_ALLOW_HTTP` |
 
 Run a single instance; the state lives in one SQLite file. See [`compose.example.yaml`](compose.example.yaml) for a deployment behind a TLS reverse proxy.
+
+## Several communities
+
+One instance can watch the nodes of several communities.
+
+- **Single (default):** `DATA_URL` only. Behaviour, metrics and stored data are unchanged.
+- **`SOURCES`:** named sources, e.g. `SOURCES=ffmuc=https://…/meshviewer.json,ffa=https://…/nodelist.json`. The format (meshviewer or nodelist) is detected from the content. Explicit sources are operator-trusted and may be internal.
+- **`FEDERATION=true`:** reads the community directory and fetches every community that publishes a `meshviewer` or `nodelist` map. A meshviewer URL ending in `.json` is used as is, otherwise `/data/meshviewer.json` is appended; nodelist URLs are used as is. `hopglass`, `ffmap` and other types are skipped. Communities sharing one data URL (metacommunities) are fetched once, under their smallest key. The directory and all URLs in it are untrusted: they are fetched through a client that only connects to public addresses (checked at connect time, also for the at most 3 redirects), with a body limit, timeout, at most 8 concurrent fetches and conditional requests (`ETag`/`If-Modified-Since`). The last good directory is kept when a refresh fails. Combined with `SOURCES`, explicit sources win: a federation entry with the same key or data URL is skipped. To spare community servers keep `FEDERATION_INTERVAL` at `5m` or more (a `POLL_INTERVAL` of `5m` or more has the same effect); between fetches the last snapshot is reused, and the stale limit of a federation source is `STALE_AFTER + FEDERATION_INTERVAL`.
+
+**Nodelist limits:** no statistics, links or mesh partners. `lastcontact` is the last seen time; without it an online node counts as seen at `updated_at` and an offline node as seen 30 days before (clearly offline). Ids that are no hex node ids are skipped.
+
+**Merging:** each source keeps its last good data; offline age is measured against the source's own clock (every `LastSeen` is shifted by merge time minus the source's timestamp). Duplicate node ids keep the entry of a healthy source with the newest `LastSeen`. Mass-outage detection groups by source and domain.
+
+**Held sources:** a source is held when its fetch failed, its data is stale or from the future, its node count dropped below half of the last good count, or a federation cap was hit. Nodes of held sources keep their state: no offline or recovery messages. A subscribed node missing from the data only goes offline when its last known source is healthy; with an unknown source it is held. After switching from `DATA_URL` to `SOURCES`/`FEDERATION`, set `LEGACY_SOURCE` to the key that carried the old nodes: stored states without a source count as that source and get it written on their next change (no migration job).
+
+**Firmware notices** only go to nodes of sources listed in `FIRMWARE_SOURCES` (default none).
+
+**Pages and messages** show the community (federation directory name, else the key) next to each node; the search form has a community selector (`?c=<key>` on `/` and `/search` preselects it, so a community can link to its filtered page).
+
+**Metrics** are aggregates only: `node_alert_sources{state=total|healthy|held}` and `node_alert_held_nodes{reason}`. There is no per-source label (federation has about 200 sources); per-source details are in the logs (key and host only).
 
 ## Webhooks
 

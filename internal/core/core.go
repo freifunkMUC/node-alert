@@ -67,8 +67,12 @@ type Node struct {
 	Hostname string
 	Domain   string // mesh domain/segment, may be empty
 	MAC      string // e.g. "aa:00:00:00:00:01", may be empty
-	LastSeen time.Time
-	Stats    *NodeStats // nil when the data has no statistics for the node
+	Source   string // source (community) key; empty with a single unnamed source
+	// Community is the display name of the source (federation directory name),
+	// empty if unknown; messages fall back to Source.
+	Community string
+	LastSeen  time.Time
+	Stats     *NodeStats // nil when the data has no statistics for the node
 }
 
 // NodeStats are the statistics a node reports (public map data).
@@ -112,6 +116,31 @@ type Snapshot struct {
 	// nodes, VPN uplinks excluded), keyed by node id.
 	Mesh  map[string][]string
 	Links []Link // all links between known nodes
+	// Sources is set (possibly empty) when the data merges several sources and
+	// nil with a single unnamed source. Timestamp is then the fetch time of the
+	// cycle and every LastSeen is shifted onto it, see source.Multi.
+	Sources map[string]SourceInfo
+}
+
+// SourceInfo describes one source of a merged snapshot.
+type SourceInfo struct {
+	Name  string // display name, e.g. the community name; may be empty
+	Held  bool   // data unusable this cycle: node states must not change
+	Nodes int    // nodes the source contributed
+}
+
+// Multi reports whether the snapshot merges several named sources.
+func (s *Snapshot) Multi() bool { return s != nil && s.Sources != nil }
+
+// SourceLabel returns the display name of a source, falling back to its key.
+func (s *Snapshot) SourceLabel(key string) string {
+	if key == "" {
+		return ""
+	}
+	if n := s.Sources[key].Name; n != "" {
+		return n
+	}
+	return key
 }
 
 // MeshPartners returns the other nodes of id's mesh cloud, sorted by id;
@@ -156,6 +185,7 @@ type NodeState struct {
 	NodeID    string
 	Hostname  string
 	Domain    string // last known domain, for nodes missing from the data
+	Source    string // last known source key; empty if never seen in multi mode
 	Online    bool
 	Alert     AlertState
 	ChangedAt time.Time // time of the last online/offline transition

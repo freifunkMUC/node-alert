@@ -1,4 +1,5 @@
-// Package source fetches and parses meshviewer.json.
+// Package source fetches and parses meshviewer.json and nodelist.json, from
+// one URL (Fetcher) or merged from several communities (Multi).
 package source
 
 import (
@@ -73,10 +74,19 @@ type rawNode struct {
 		Enabled *bool   `json:"enabled"`
 		Branch  *string `json:"branch"`
 	} `json:"autoupdater"`
+
+	// nodelist.json
+	ID     any    `json:"id"`
+	Name   string `json:"name"`
+	Status *struct {
+		Online      any `json:"online"`
+		Lastcontact any `json:"lastcontact"`
+	} `json:"status"`
 }
 
 type rawDoc struct {
 	Timestamp string    `json:"timestamp"`
+	UpdatedAt string    `json:"updated_at"` // nodelist.json
 	Nodes     []rawNode `json:"nodes"`
 	Links     []struct {
 		Type     string   `json:"type"`
@@ -95,26 +105,48 @@ func parseTime(s string) (time.Time, error) {
 	return time.Parse("2006-01-02T15:04:05Z0700", s)
 }
 
+// validators are the cache validators of the last successful response.
+type validators struct{ etag, lastModified string }
+
 // Fetch downloads and parses the data.
 func (f *Fetcher) Fetch(ctx context.Context) (core.Snapshot, error) {
+	snap, _, _, err := f.get(ctx, validators{})
+	return snap, err
+}
+
+// get is Fetch with a conditional request; notModified is true on 304.
+func (f *Fetcher) get(ctx context.Context, v validators) (snap core.Snapshot, nv validators, notModified bool, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.url, nil)
 	if err != nil {
-		return core.Snapshot{}, errors.New("source: invalid request")
+		return core.Snapshot{}, v, false, errors.New("source: invalid request")
 	}
 	req.Header.Set("User-Agent", "node-alert")
+	if v.etag != "" {
+		req.Header.Set("If-None-Match", v.etag)
+	}
+	if v.lastModified != "" {
+		req.Header.Set("If-Modified-Since", v.lastModified)
+	}
 	resp, err := f.client.Do(req)
 	if err != nil {
 		// url.Error would repeat the URL; keep only the cause.
 		if ctx.Err() != nil {
-			return core.Snapshot{}, ctx.Err()
+			return core.Snapshot{}, v, false, ctx.Err()
 		}
-		return core.Snapshot{}, errors.New("source: request failed")
+		return core.Snapshot{}, v, false, errors.New("source: request failed")
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return core.Snapshot{}, fmt.Errorf("source: unexpected status %d", resp.StatusCode)
+	if resp.StatusCode == http.StatusNotModified && (v.etag != "" || v.lastModified != "") {
+		return core.Snapshot{}, v, true, nil
 	}
-	return parse(io.LimitReader(resp.Body, maxBody))
+	if resp.StatusCode != http.StatusOK {
+		return core.Snapshot{}, v, false, fmt.Errorf("source: unexpected status %d", resp.StatusCode)
+	}
+	snap, err = parse(io.LimitReader(resp.Body, maxBody))
+	if err != nil {
+		return core.Snapshot{}, v, false, err
+	}
+	return snap, validators{resp.Header.Get("ETag"), resp.Header.Get("Last-Modified")}, false, nil
 }
 
 func parse(r io.Reader) (core.Snapshot, error) {
@@ -123,6 +155,9 @@ func parse(r io.Reader) (core.Snapshot, error) {
 		return core.Snapshot{}, fmt.Errorf("source: decode: %w", err)
 	}
 	if doc.Timestamp == "" {
+		if doc.UpdatedAt != "" {
+			return parseNodelist(doc)
+		}
 		return core.Snapshot{}, errors.New("source: missing timestamp")
 	}
 	ts, err := parseTime(doc.Timestamp)
@@ -246,4 +281,43 @@ func knownLinks(doc rawDoc, nodes map[string]core.Node) []core.Link {
 		})
 	}
 	return links
+}
+
+// offlineLastSeen is how long before updated_at a nodelist node without
+// lastcontact is placed, so that it counts as clearly offline.
+const offlineLastSeen = 30 * 24 * time.Hour
+
+// parseNodelist maps a nodelist.json document (api.freifunk.net schema). It
+// carries no statistics or links; ids that are no hex node ids are skipped.
+func parseNodelist(doc rawDoc) (core.Snapshot, error) {
+	ts, err := parseTime(doc.UpdatedAt)
+	if err != nil {
+		return core.Snapshot{}, fmt.Errorf("source: bad updated_at: %w", err)
+	}
+	snap := core.Snapshot{Timestamp: ts, Nodes: make(map[string]core.Node, len(doc.Nodes))}
+	skipped := 0
+	for _, n := range doc.Nodes {
+		raw, _ := n.ID.(string)
+		id := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(raw), ":", ""))
+		if !nodeIDRe.MatchString(id) {
+			skipped++
+			continue
+		}
+		online, lastcontact := false, ""
+		if n.Status != nil {
+			online, _ = n.Status.Online.(bool)
+			lastcontact, _ = n.Status.Lastcontact.(string)
+		}
+		seen, err := parseTime(lastcontact)
+		switch {
+		case err == nil:
+		case online:
+			seen = ts
+		default:
+			seen = ts.Add(-offlineLastSeen)
+		}
+		snap.Nodes[id] = core.Node{ID: id, Hostname: core.CleanHostname(n.Name), LastSeen: seen}
+	}
+	slog.Debug("source: parsed nodelist", "nodes", len(snap.Nodes), "skipped", skipped)
+	return snap, nil
 }

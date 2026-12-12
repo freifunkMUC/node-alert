@@ -16,7 +16,7 @@
 <div class="card shadow-sm mt-3"><div class="card-body">
 <h2 class="h5">Knoten <span class="text-body-secondary fw-normal fs-6">{{len .D.Nodes}} von {{.D.MaxNodes}}</span></h2>
 {{if .D.Nodes}}<div class="table-responsive"><table class="table table-sm align-middle mb-0"><thead><tr><th scope="col">Name</th><th scope="col" class="d-none d-sm-table-cell">ID</th><th scope="col">Status</th><th scope="col"><span class="visually-hidden">Aktion</span></th></tr></thead><tbody>
-{{range .D.Nodes}}<tr><td>{{.Hostname}}<div class="small d-sm-none"><code>{{.ID}}</code></div></td><td class="d-none d-sm-table-cell"><code>{{.ID}}</code></td>
+{{range .D.Nodes}}<tr><td>{{.Hostname}}{{if .Community}} <span class="badge text-bg-light border">{{.Community}}</span>{{end}}<div class="small d-sm-none"><code>{{.ID}}</code></div></td><td class="d-none d-sm-table-cell"><code>{{.ID}}</code></td>
 <td>{{if .Known}}{{if .Online}}<span class="badge text-bg-success">online</span>{{else}}<span class="badge text-bg-secondary">offline</span>{{end}}{{else}}<span class="badge text-bg-light border">unbekannt</span>{{end}}</td>
 <td class="text-end"><form method="post" action="/manage/{{$.D.Token}}/remove"><input type="hidden" name="node" value="{{.ID}}"><button type="submit" class="btn btn-sm btn-outline-secondary text-nowrap">Entfernen</button></form></td></tr>{{end}}
 </tbody></table></div>{{else}}<p class="mb-0 text-body-secondary">Keine Knoten.</p>{{end}}
@@ -26,7 +26,7 @@
 <h2 class="h5">Weitere Knoten im Mesh</h2>
 <p class="small text-body-secondary">Diese Knoten hängen im selben Mesh wie deine Knoten.</p>
 <div class="table-responsive"><table class="table table-sm align-middle mb-0"><thead><tr><th scope="col">Name</th><th scope="col" class="d-none d-sm-table-cell">ID</th><th scope="col">Status</th><th scope="col"><span class="visually-hidden">Aktion</span></th></tr></thead><tbody>
-{{range .D.MeshPartners}}<tr><td>{{.Hostname}}<div class="small d-sm-none"><code>{{.ID}}</code></div></td><td class="d-none d-sm-table-cell"><code>{{.ID}}</code></td>
+{{range .D.MeshPartners}}<tr><td>{{.Hostname}}{{if .Community}} <span class="badge text-bg-light border">{{.Community}}</span>{{end}}<div class="small d-sm-none"><code>{{.ID}}</code></div></td><td class="d-none d-sm-table-cell"><code>{{.ID}}</code></td>
 <td>{{if .Online}}<span class="badge text-bg-success">online</span>{{else}}<span class="badge text-bg-secondary">offline</span>{{end}}</td>
 <td class="text-end"><form method="post" action="/manage/{{$.D.Token}}/add"><input type="hidden" name="node" value="{{.ID}}"><button type="submit" class="btn btn-sm btn-outline-secondary text-nowrap">Mit überwachen</button></form></td></tr>{{end}}
 </tbody></table></div>
