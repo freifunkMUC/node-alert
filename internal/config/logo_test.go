@@ -30,10 +30,19 @@ func TestLoadLogo(t *testing.T) {
 		{w("g.gif", "GIF89a"), false},
 		{w("h.svg", "<svg>"+strings.Repeat("x", maxLogo)), false},
 		{filepath.Join(d, "missing.svg"), false},
+		{w("i.ico", "\x00\x00\x01\x00\x01\x00"), false},
 	} {
 		_, _, err := loadLogo(c.path)
 		if (err == nil) != c.ok {
 			t.Errorf("%s: err=%v, want ok=%v", filepath.Base(c.path), err, c.ok)
 		}
+	}
+	for name, ok := range map[string]bool{"i.ico": true, "d.png": true, "e.png": false} {
+		if _, _, err := loadImage(filepath.Join(d, name), true); (err == nil) != ok {
+			t.Errorf("favicon %s: err=%v, want ok=%v", name, err, ok)
+		}
+	}
+	if _, typ, _ := loadImage(filepath.Join(d, "i.ico"), true); typ != "image/x-icon" {
+		t.Errorf("ico type %q", typ)
 	}
 }

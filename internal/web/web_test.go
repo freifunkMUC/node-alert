@@ -671,6 +671,21 @@ func TestMeshPartners(t *testing.T) {
 	}
 }
 
+func TestFavicon(t *testing.T) {
+	e := newEnv(t, nil)
+	w := e.code(t, "GET", "/favicon.ico", nil, 200)
+	if w.Header().Get("Content-Type") != "image/x-icon" || !strings.HasPrefix(w.Body.String(), "\x00\x00\x01\x00") {
+		t.Errorf("default favicon: %v", w.Header())
+	}
+	if !strings.Contains(e.code(t, "GET", "/", nil, 200).Body.String(), `<link rel="icon" href="/favicon.ico">`) {
+		t.Error("icon link missing")
+	}
+	e = newEnv(t, func(c *Config) { c.Favicon, c.FaviconType = []byte("<svg/>"), "image/svg+xml" })
+	if w := e.code(t, "GET", "/favicon.ico", nil, 200); w.Header().Get("Content-Type") != "image/svg+xml" || w.Body.String() != "<svg/>" {
+		t.Errorf("custom favicon: %v", w.Header())
+	}
+}
+
 func TestLogo(t *testing.T) {
 	e := newEnv(t, nil)
 	e.code(t, "GET", "/logo", nil, 404)
