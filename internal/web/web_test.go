@@ -412,6 +412,16 @@ func TestTrustProxyIP(t *testing.T) {
 	}
 }
 
+func TestTrustProxyIPMultipleHeaderLines(t *testing.T) {
+	s := &server{cfg: Config{TrustProxy: true}}
+	r := httptest.NewRequest("POST", "/subscribe", nil)
+	r.Header.Add("X-Forwarded-For", "198.51.100.1")
+	r.Header.Add("X-Forwarded-For", "203.0.113.7")
+	if ip := s.clientIP(r); ip != "203.0.113.7" {
+		t.Errorf("client IP %q, want the entry of the last line", ip)
+	}
+}
+
 func TestExistingSubscriberLimit(t *testing.T) {
 	e := newEnv(t, nil)
 	e.code(t, "POST", "/subscribe", sub("a@b.de", "aa0000000001", "001122334455"), 200)
