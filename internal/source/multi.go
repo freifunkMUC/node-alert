@@ -269,6 +269,15 @@ func (m *Multi) merge(work []*state, T time.Time) core.Snapshot {
 	meshSets := map[string]map[string]bool{}
 	fedNodes := 0
 	dups := map[string]bool{}
+	// Ids of the operator-configured sources; federation sources cannot provide them.
+	own := map[string]bool{}
+	for _, st := range work {
+		if !st.fed {
+			for id := range st.idRef() {
+				own[id] = true
+			}
+		}
+	}
 	for _, st := range work {
 		key := st.spec.Key
 		code, detail := m.unhealthy(st, T)
@@ -296,6 +305,9 @@ func (m *Multi) merge(work []*state, T time.Time) core.Snapshot {
 		out.Sources[key] = info
 		shift := T.Sub(st.good.Timestamp)
 		for id, n := range st.good.Nodes {
+			if st.fed && own[id] {
+				continue
+			}
 			n.Source, n.Community = key, st.spec.Name
 			bad := st.unusable[id]
 			if bad || n.LastSeen.After(st.good.Timestamp) {

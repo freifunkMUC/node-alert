@@ -507,6 +507,34 @@ func TestExportIncludeExcludeAndExplicitWins(t *testing.T) {
 	}
 }
 
+func TestExportCannotTakeOverConfiguredIDs(t *testing.T) {
+	const id = "aa0000000000"
+	// "a" sorts before and "z" after the federation source key.
+	for _, key := range []string{"a", "z"} {
+		now := tT
+		e := &exportServer{}
+		e.set(exportJSON(1, xsrc{id: "ffa", name: "A", dataTS: tp(tT), nodes: map[string]time.Time{id: tT}}), 0)
+		x := &feed{}
+		x.set(tT, map[string]time.Time{id: tT.Add(-time.Hour)})
+		sx := serveFeed(t, x)
+		sx.Key = key
+		m := newFed(t, &now, e, func(c *MultiConfig) { c.Static = []Spec{sx} })
+		snap, err := m.Fetch(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := snap.Nodes[id].Source; got != key {
+			t.Errorf("key %q: node taken from source %q", key, got)
+		}
+		// also while the configured source fails
+		x.status = http.StatusInternalServerError
+		snap, _ = m.Fetch(context.Background())
+		if got := snap.Nodes[id].Source; got != key {
+			t.Errorf("key %q, failing: node taken from source %q", key, got)
+		}
+	}
+}
+
 func TestExportPacingConditionalAndStaleLimit(t *testing.T) {
 	now := tT
 	e := &exportServer{etag: `"e1"`}
