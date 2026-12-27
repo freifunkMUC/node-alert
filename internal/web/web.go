@@ -679,6 +679,20 @@ func (s *server) subscribe(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Matrix opens a room only for unknown addresses: answer first so timing does not tell them apart.
+	if ch == core.ChannelMatrix {
+		p := core.Pending{Token: core.NewToken(), Recipient: rcpt, CreatedAt: now, ExpiresAt: now.Add(s.cfg.VerifyTTL),
+			NotifyUpdates: s.cfg.Updates != nil && r.PostForm.Get("updates") == "1"}
+		select {
+		case s.recoverSlots <- struct{}{}:
+			s.bg.Add(1)
+			go s.verifyDetached(sender, p, nodes)
+		default:
+			s.log.Warn("verify dropped", "reason", "busy")
+		}
+		s.msg(w, r, 200, "Bestätigung angefordert", "Wir haben eine Nachricht mit einem Bestätigungslink an die Adresse geschickt (24 Stunden gültig). Erst nach der Bestätigung wirst du benachrichtigt.")
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), sendTimeout)
 	defer cancel()
 	if err := sender.Prepare(ctx, &rcpt); err != nil {
@@ -712,6 +726,27 @@ func (s *server) subscribe(w http.ResponseWriter, r *http.Request) {
 	}
 	s.log.Info("verification sent", "channel", ch, "nodes", len(nodes))
 	s.msg(w, r, 200, "Bestätigung angefordert", "Wir haben eine Nachricht mit einem Bestätigungslink an die Adresse geschickt (24 Stunden gültig). Erst nach der Bestätigung wirst du benachrichtigt.")
+}
+
+func (s *server) verifyDetached(sender core.Sender, p core.Pending, nodes []core.Node) {
+	defer func() { <-s.recoverSlots; s.bg.Done() }()
+	ctx, cancel := context.WithTimeout(context.Background(), sendTimeout)
+	defer cancel()
+	for _, n := range nodes {
+		p.NodeIDs = append(p.NodeIDs, n.ID)
+	}
+	err := sender.Prepare(ctx, &p.Recipient)
+	if err == nil {
+		err = s.st.CreatePending(ctx, p)
+	}
+	if err == nil {
+		err = sender.Send(ctx, p.Recipient, s.texts.Verify(p.Token, nodes))
+	}
+	if err != nil {
+		s.log.Warn("verify delivery failed", "channel", p.Channel, "class", errClass(err))
+		return
+	}
+	s.log.Info("verification sent", "channel", p.Channel, "nodes", len(nodes))
 }
 
 // errClass reduces a channel error to a coarse class for logs; channel errors
