@@ -777,3 +777,32 @@ func TestRecoverRateLimit(t *testing.T) {
 	e.code(t, "POST", "/recover", rec("zz@b.de"), 429)
 	e.srv.bg.Wait()
 }
+
+type slowRoomSender struct {
+	fakeSender
+	release chan struct{}
+}
+
+func (f *slowRoomSender) Prepare(context.Context, *core.Recipient) error {
+	select {
+	case <-f.release:
+		return nil
+	case <-time.After(2 * time.Second):
+		return errors.New("answer waited for the room")
+	}
+}
+
+// The answer must not wait for the room, else it tells new and known addresses apart.
+func TestSubscribeMatrixDetached(t *testing.T) {
+	e := newEnv(t, nil)
+	mx := &slowRoomSender{fakeSender{ch: core.ChannelMatrix}, make(chan struct{})}
+	e.srv.senders[core.ChannelMatrix] = mx
+	form := sub("@a:example.org", "aa0000000001")
+	form.Set("channel", "matrix")
+	e.code(t, "POST", "/subscribe", form, 200)
+	close(mx.release)
+	e.srv.bg.Wait()
+	if len(mx.sent) != 1 || len(e.st.pending) != 1 {
+		t.Fatalf("sent %d, pending %d", len(mx.sent), len(e.st.pending))
+	}
+}
